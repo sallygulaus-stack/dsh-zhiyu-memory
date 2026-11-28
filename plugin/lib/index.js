@@ -8,6 +8,7 @@ import { calculateDeepSeekCost } from './pricing.js'
 const name = 'companion-memory'
 const inject = ['tools', 'systemPrompt', 'llm']
 const QQ_WAIT_TOOL = 'mcp__snowluma__qq_wait_for_messages'
+const QQ_SEND_MESSAGE_TOOL = 'mcp__snowluma__qq_send_message'
 const LOW_VALUE = /^(你好|嗨|哈[哈呵]+|嗯+|哦+|好的?|好呀|收到|谢谢|谢了|晚安|早安|ok|okay)$/iu
 const MEMORY_META_QUERY = /(你还记得|你记得|记忆里|长期偏好|有什么.*偏好|只根据已有记忆|只根据.*记忆|不要猜|新开.*聊天|翻阅.*记忆|记忆插件|companion_memory|使用.*(记忆|recall|remember|consolidate)|测试数据|不要编造)/iu
 const HALF_LIFE_HOURS = {
@@ -28,6 +29,12 @@ const LEXICAL_STOP_CHARS = new Set('的了是我你他她它我们你们他们�
 const SEMANTIC_HISTORY_QUERY = /(上次|以前|之前|那次|记得|共同|经历|当时|曾经|换个说法|有关)/u
 const DAILY_EVENT = /(?:(?:今天|今晚|明天|刚才|待会|这两天|最近).{0,24}(?:一起|我们|咱们|看|吃|喝|聊|玩|等|追|做|发射|比赛|直播|电影|饭|饺子))|(?:(?:一起|我们|咱们).{0,18}(?:看|吃|喝|聊|玩|等|追|做|去|守着|等着))/u
 const CONTINUATION_CUE = /刚才|刚刚|上一(?:轮|个对话|个会话)|前面|之前说的|我们聊到|还没说完|(?:接着|继续)(?:说|聊|吧|下去|就|做)|上(?:回|次)(?:那|的)|那个|那样|那份|那套|这种|这样|一样|照旧|原样|照原来|老样子/u
+const CONTEXT_CONTINUATION_CUE = /^(?:继续|接着|刚才|上面|这个|那个|这样|那样|这件|这条|这次|下次|它)|(?:也就是说|我的意思是|接着说|继续说|再补充|具体来说|说回|刚才说的|前面提到)/u
+const CONTEXT_STOP_TERMS = new Set('爸爸 鱼鱼 小鱼 知鱼 记得 记忆 这个 那个 今天 明天 昨天 现在 刚才 下次 上次 事情 东西 说了 说的 图片 照片 链接 吃了 吃过 饭菜'.split(' '))
+const CONTEXT_MAX_GAP_MS = 12 * 60 * 1000
+const CONTEXT_MAX_SPAN_MS = 30 * 60 * 1000
+const CONTEXT_MAX_TURNS = 8
+const CONTEXT_MIN_SHARED_TERMS = 1
 const SHORT_CONTINUATION = /^(?:嗯|好|那|就|还|用|按|还是|再来|继续|老规矩|照旧|原样|照原来|老样子|不改了|不换了|那样|这样|那份|那套|那个|刚(?:才|刚)(?:说的)?|也|来吧|行吗|可以吗|吗|吧|呢|[，、,.。！!？?\s])+$/u
 const OPEN_MEAL_QUERY = /^(?:现在|今天(?:晚上)?|今晚|中午|晚上|明天|早上|早餐|午餐|晚餐|夜宵)?[，、,\s]*(?:我们|咱们)?(?:想|要|该|可以|应该)?吃(?:点儿?|些)?什么(?:好|呢|呀|啊|吧|合适)?[。！!？?\s]*$/u
 const MEAL_WORD = /吃|饭|菜|点餐|夜宵/u
@@ -241,6 +248,12 @@ function terms(text) {
   return result
 }
 
+function isContextTopicTerm(term) {
+  return term.length > 1
+    && !/^\p{N}+$/u.test(term)
+    && ![...term].some((char) => LEXICAL_STOP_CHARS.has(char))
+}
+
 function lexicalScore(query, text) {
   const q = terms(query)
   if (!q.size) return 0
@@ -360,6 +373,25 @@ function textOfContent(content) {
 
 function messageText(message) {
   return textOfContent(message?.content)
+}
+
+function qqSendMessages(value) {
+  let messages = value
+  if (typeof messages === 'string') {
+    const trimmed = messages.trim()
+    if (trimmed.startsWith('[') || trimmed.startsWith('"')) {
+      try {
+        const parsed = JSON.parse(trimmed)
+        if (Array.isArray(parsed)) messages = parsed.map(String)
+        else if (typeof parsed === 'string') messages = parsed
+      } catch {
+        // The bridge treats malformed JSON-looking text as a literal message too.
+      }
+    }
+  }
+  return (Array.isArray(messages) ? messages : [messages])
+    .map((text) => String(text ?? '').trim())
+    .filter(Boolean)
 }
 
 function message(id, text) {
@@ -828,6 +860,7 @@ class MemoryEngine {
     speaker,
     text,
     sourceKey,
+    sourceKind = 'dsh-event',
     occurredAt = now(),
     historicalTimeBasis,
     writePriority = null,
@@ -862,6 +895,7 @@ class MemoryEngine {
       speaker,
       text: value,
       sourceKey: sourceKey ?? null,
+      sourceKind,
       contentHash: sha256(value),
       occurredAt,
       ...(historicalTimeBasis ? { historicalTimeBasis } : {}),
@@ -875,6 +909,7 @@ class MemoryEngine {
       throw error
     }
     this.turns.push(turn)
+    if (writeMode === 'context-only') return { stored: true, candidate: null, turn }
     const kind = ['fact', 'preference', 'relationship', 'emotion', 'commitment', 'event'].includes(forcedKind)
       ? forcedKind
       : classify(value, speaker)
@@ -1650,55 +1685,151 @@ class MemoryEngine {
     }
   }
 
-  contextForMemory(memory, { maxTurns = 8, maxChars = 240 } = {}) {
+  contextForMemory(memory, { maxTurns = 8, maxChars = 600 } = {}) {
     if (!memory?.sourceSessionId || !Array.isArray(memory.sourceTurnIds) || !memory.sourceTurnIds.length) return []
     const sourceIds = new Set(memory.sourceTurnIds)
     const turns = this.turns
-      .map((turn, index) => ({ turn, index }))
+      .map((turn, globalIndex) => ({ turn, globalIndex }))
       .filter(({ turn }) => turn.sessionId === memory.sourceSessionId
-        && ['user', 'assistant'].includes(turn.speaker)
+        && (turn.speaker === 'user' || (turn.speaker === 'assistant' && turn.sourceKind === 'qq-outbound-message'))
+        && !isRuntimeInjection(turn.text, turn.speaker)
         && !this.purgedTurnIds.has(turn.id))
-    const sources = turns
-      .map((entry, index) => ({ ...entry, index }))
-      .filter(({ turn }) => sourceIds.has(turn.id))
+    const sources = turns.filter(({ turn }) => sourceIds.has(turn.id))
     if (!sources.length) return []
 
-    // A memory may accumulate several source turns over time. Its current evidence
-    // identifies the episode to show; do not stitch separate repetitions together.
     const evidence = String(memory.evidence || '')
     const source = sources.find(({ turn }) => (
       turn.text === evidence
       || (evidence && (turn.text.startsWith(evidence) || evidence.startsWith(turn.text)))
     )) || sources.at(-1)
-    const candidates = source.turn.speaker === 'assistant'
-      ? [{ entry: turns[source.index - 1], relation: 'prompt' }]
-      : turns[source.index + 1]?.turn.speaker === 'assistant'
-        ? [{ entry: turns[source.index + 1], relation: 'response' }]
-        : []
-    const sharedTerms = (left, right) => {
-      const leftTerms = terms(left)
+    const anchorIndex = turns.findIndex(({ turn }) => turn.id === source.turn.id)
+    const turnLimit = Math.min(CONTEXT_MAX_TURNS, Math.max(1, Number(maxTurns) || 1))
+    const charLimit = Math.max(1, Number(maxChars) || 1)
+    const format = (entries) => entries
+      .sort((left, right) => left.globalIndex - right.globalIndex)
+      .map(({ turn, relation }) => ({
+        relation,
+        speaker: turn.speaker,
+        text: String(turn.text || '').slice(0, charLimit),
+        occurredAt: turn.occurredAt ?? null,
+      }))
+    const sharedEvidenceTerms = (left, right) => {
       const rightTerms = terms(right)
-      return [...leftTerms].filter((term) => term.length > 1 && rightTerms.has(term)).length
+      return [...terms(left)].some((term) => (
+        isContextTopicTerm(term)
+          && !CONTEXT_STOP_TERMS.has(term) && rightTerms.has(term)
+      ))
     }
-    const partner = candidates.find(({ entry }) => (
-      entry
-      && entry.turn.speaker !== source.turn.speaker
-      && (
-        sharedTerms(source.turn.text, entry.turn.text) > 0
-        || (entry.index === source.index - 1 || entry.index === source.index + 1)
-      )
-    ))
-    const snippet = [
-      ...(partner ? [{ ...partner.entry, relation: partner.relation }] : []),
-      { ...source, relation: 'evidence' },
-    ].sort((a, b) => a.index - b.index)
-      .slice(-Math.max(1, maxTurns))
-    return snippet.map(({ turn, relation }) => ({
-      relation,
-      speaker: turn.speaker,
-      text: String(turn.text || '').slice(0, maxChars),
-      occurredAt: turn.occurredAt ?? null,
-    }))
+
+    if (source.turn.sourceKey?.startsWith('tool:')) {
+      const sourceTime = new Date(source.turn.occurredAt || source.turn.recordedAt).getTime()
+      const prompt = turns
+        .slice(0, anchorIndex)
+        .reverse()
+        .find(({ turn }) => turn.speaker === 'user' && !turn.sourceKey?.startsWith('tool:'))
+      const response = turns[anchorIndex + 1]
+      const promptTime = prompt && new Date(prompt.turn.occurredAt || prompt.turn.recordedAt).getTime()
+      const responseTime = response && new Date(response.turn.occurredAt || response.turn.recordedAt).getTime()
+      const promptMatches = prompt?.turn.speaker === 'user'
+        && !prompt.turn.sourceKey?.startsWith('tool:')
+        && Number.isFinite(sourceTime)
+        && Number.isFinite(promptTime)
+        && sourceTime >= promptTime
+        && sourceTime - promptTime <= 2 * 60 * 1000
+        && sharedEvidenceTerms(evidence, prompt.turn.text)
+      const spokenReply = promptMatches
+        ? turns[turns.indexOf(prompt) + 1]
+        : null
+      const spokenReplyTime = spokenReply && new Date(spokenReply.turn.occurredAt || spokenReply.turn.recordedAt).getTime()
+      const spokenReplyMatches = spokenReply?.turn.speaker === 'assistant'
+        && spokenReply.turn.sourceKind === 'qq-outbound-message'
+        && Number.isFinite(spokenReplyTime)
+        && spokenReplyTime >= promptTime
+        && spokenReplyTime - promptTime <= 2 * 60 * 1000
+      const responseMatches = response?.turn.speaker === 'assistant'
+        && response.turn.sourceKind === 'qq-outbound-message'
+        && Number.isFinite(sourceTime)
+        && Number.isFinite(responseTime)
+        && responseTime >= sourceTime
+        && responseTime - sourceTime <= CONTEXT_MAX_GAP_MS
+        && /(记好了|记上了|记下来|记下了|记进|记到|记了|保存成功|已经保存|已保存|写入成功)/u.test(response.turn.text)
+      const sides = [
+        ...(promptMatches ? [{ ...prompt, relation: 'prompt' }] : []),
+        ...(spokenReplyMatches ? [{ ...spokenReply, relation: 'response' }] : []),
+        ...(responseMatches ? [{ ...response, relation: 'response' }] : []),
+      ].slice(0, Math.max(0, turnLimit - 1))
+      return format([...sides, { ...source, relation: 'evidence' }])
+    }
+
+    const selected = new Map([[anchorIndex, { ...source, relation: 'evidence' }]])
+    const topicTerms = new Set([...terms(source.turn.text)]
+      .filter((term) => isContextTopicTerm(term) && !CONTEXT_STOP_TERMS.has(term)))
+    const sharedTermCount = (leftTerms, rightText) => {
+      const rightTerms = terms(rightText)
+      return [...leftTerms].filter((term) => (
+        isContextTopicTerm(term)
+          && !CONTEXT_STOP_TERMS.has(term) && rightTerms.has(term)
+      )).length
+    }
+    const timestamp = ({ turn }) => {
+      const value = turn.occurredAt || turn.recordedAt
+      return value ? new Date(value).getTime() : Number.NaN
+    }
+    const edges = { '-1': anchorIndex, '1': anchorIndex }
+    const extend = (direction) => {
+      const cursor = edges[direction]
+      const nextIndex = cursor + direction
+      const candidate = turns[nextIndex]
+      if (!candidate) return false
+      if (candidate.turn.sourceKind?.startsWith('puppet-memory')) return false
+      if (candidate.turn.sourceKey?.startsWith('tool:')) return false
+      const candidateTime = timestamp(candidate)
+      const edgeTime = timestamp(turns[cursor])
+      if (!Number.isFinite(candidateTime) || !Number.isFinite(edgeTime)
+        || Math.abs(candidateTime - edgeTime) > CONTEXT_MAX_GAP_MS
+        || Math.abs(candidateTime - timestamp(turns[anchorIndex])) > CONTEXT_MAX_SPAN_MS) return false
+
+      const text = String(candidate.turn.text || '').trim()
+      const overlap = sharedTermCount(topicTerms, text)
+      const gapFromAnchor = Math.abs(candidateTime - timestamp(turns[anchorIndex]))
+      const shortContinuation = text.length <= 32
+        && CONTEXT_CONTINUATION_CUE.test(text)
+        && gapFromAnchor <= 2 * 60 * 1000
+      const isTurnTakingReply = direction < 0
+        ? source.turn.speaker === 'assistant' && candidate.turn.speaker === 'user'
+        : source.turn.speaker === 'user' && candidate.turn.speaker === 'assistant'
+      const isDirectReply = isTurnTakingReply && gapFromAnchor <= 2 * 60 * 1000
+      if (overlap < CONTEXT_MIN_SHARED_TERMS
+        && !shortContinuation
+        && !isDirectReply) return false
+
+      selected.set(nextIndex, {
+        ...candidate,
+        relation: candidate.turn.speaker === source.turn.speaker
+          ? source.turn.sourceKey?.startsWith('tool:') && candidate.turn.sourceKey?.startsWith('user:')
+            ? 'prompt'
+            : 'continuation'
+          : source.turn.sourceKey?.startsWith('tool:')
+            ? candidate.turn.sourceKind === 'qq-outbound-message' ? 'response' : 'prompt'
+            : direction < 0 ? 'prompt' : 'response',
+      })
+      edges[direction] = nextIndex
+      return true
+    }
+    let leftOpen = true
+    let rightOpen = true
+    while (selected.size < turnLimit && (leftOpen || rightOpen)) {
+      if (leftOpen) leftOpen = extend(-1)
+      if (selected.size < turnLimit && rightOpen) rightOpen = extend(1)
+    }
+    return [...selected.entries()]
+      .sort(([left], [right]) => left - right)
+      .map(([, { turn, relation }]) => ({
+        relation,
+        speaker: turn.speaker,
+        text: String(turn.text || '').slice(0, charLimit),
+        occurredAt: turn.occurredAt ?? null,
+      }))
   }
 
   async stats() {
@@ -1982,6 +2113,7 @@ async function apply(ctx, config = {}) {
   })
 
   const pendingQqCalls = new WeakMap()
+  const pendingQqSendCalls = new WeakMap()
   const pendingQqWrites = new WeakMap()
   const ingestQq = (sessionId, parentSessionId, message, occurredAt) => engine.ingest({
     sessionId,
@@ -1997,6 +2129,7 @@ async function apply(ctx, config = {}) {
     const data = event.data
     if (event.type === 'turn/end') {
       pendingQqCalls.delete(session)
+      pendingQqSendCalls.delete(session)
       return
     }
     if (event.type === 'tool/call' && data.name === QQ_WAIT_TOOL) {
@@ -2005,9 +2138,63 @@ async function apply(ctx, config = {}) {
       calls.set(data.callId, { turn: data.turn, step: data.step })
       return
     }
+    if (event.type === 'tool/call' && data.name === QQ_SEND_MESSAGE_TOOL) {
+      let calls = pendingQqSendCalls.get(session)
+      if (!calls) pendingQqSendCalls.set(session, calls = new Map())
+      let args
+      try {
+        args = JSON.parse(data.arguments || '{}')
+      } catch {
+        return
+      }
+      calls.set(data.callId, {
+        turn: data.turn,
+        step: data.step,
+        messages: qqSendMessages(args.messages ?? args.message ?? args.text ?? args.content),
+      })
+      return
+    }
     if (event.type !== 'tool/result' || event.surfaceOp !== 'append') return
     const calls = pendingQqCalls.get(session)
     const callId = data.message?.toolCallId
+    const sendCalls = pendingQqSendCalls.get(session)
+    const sendCall = sendCalls?.get(callId)
+    if (sendCall && sendCall.turn === data.turn && sendCall.step === data.step) {
+      sendCalls.delete(callId)
+      const resultMessage = data.message
+      const resultText = textOfContent(resultMessage?.content)
+      let result
+      try {
+        result = JSON.parse(resultText)
+      } catch {
+        result = null
+      }
+      if (!resultMessage?.isError
+        && result?.ok === true
+        && result.failed === 0
+        && result.sent === sendCall.messages.length
+        && sendCall.messages.length > 0) {
+        const observedAt = new Date(event.time).toISOString()
+        const parentSessionId = session.header?.parentSession || null
+        const write = (pendingQqWrites.get(session) ?? Promise.resolve()).then(async () => {
+          for (const [index, text] of sendCall.messages.entries()) {
+            await engine.ingest({
+              sessionId: session.id,
+              parentSessionId,
+              speaker: 'assistant',
+              text,
+              sourceKey: `qq-send:${session.id}:${callId}:${index}`,
+              sourceKind: 'qq-outbound-message',
+              occurredAt: observedAt,
+              writeMode: 'context-only',
+            })
+          }
+        })
+        pendingQqWrites.set(session, write.catch(() => {}))
+        return write
+      }
+      return
+    }
     const call = calls?.get(callId)
     if (!call || call.turn !== data.turn || call.step !== data.step) return
     calls.delete(callId)

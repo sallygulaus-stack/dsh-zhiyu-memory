@@ -150,6 +150,7 @@ test('记忆旁证只返回当前证据所属的连续问答，不串入相邻�
     speaker: 'assistant',
     text: '我不爱吃大米饭。',
     sourceKey: 'rice-answer',
+    sourceKind: 'qq-outbound-message',
     forcedKind: 'preference',
   })
   await engine.ingest({
@@ -756,6 +757,103 @@ test('DSH bundle consumes only live owner QQ waits, deduplicates, and recalls in
   assert.equal(qqTurns[1].historicalTimeBasis, 'snapshot-captured-at')
   assert.equal(restored.list().length, 2)
   assert.ok(restored.list().every((row) => row.retentionClass === 'daily'))
+})
+
+test('reserved2 只把完整成功的 qq_send_message 录为旁证，不污染记忆写入', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'companion-plugin-outbound-'))
+  const handlers = new Map()
+  let tool
+  const ctx = {
+    get: () => undefined,
+    inject: () => {},
+    on: (name, handler) => {
+      handlers.set(name, handler)
+      return () => handlers.delete(name)
+    },
+    tools: { register: (registered) => { tool = registered } },
+    systemPrompt: { section: () => {}, context: () => {}, getSectionOrder: () => 5000, getContextOrder: () => 200 },
+  }
+  const session = { id: 'outbound-session', header: { parentSession: null } }
+  const name = 'mcp__snowluma__qq_send_message'
+  const call = (callId, messages, { turn = 9, step = 2, argument = 'messages' } = {}) => handlers.get('session/event')(session, {
+    type: 'tool/call',
+    time: Date.parse('2026-11-28T12:00:00.000Z'),
+    data: { turn, step, callId, name, arguments: JSON.stringify({ key: 'private:123', [argument]: messages }) },
+  })
+  const result = (callId, payload, { turn = 9, step = 2, isError = false } = {}) =>
+    handlers.get('session/event')(session, {
+      type: 'tool/result',
+      time: Date.parse('2026-11-28T12:00:03.000Z'),
+      surfaceOp: 'append',
+      data: {
+        turn,
+        step,
+        message: {
+          role: 'tool',
+          toolCallId: callId,
+          isError,
+          content: [{ type: 'text', text: typeof payload === 'string' ? payload : JSON.stringify(payload) }],
+        },
+      },
+    })
+
+  const seed = await new MemoryEngine(root).init()
+  await seed.ingest({
+    sessionId: session.id,
+    speaker: 'user',
+    text: '小鱼，今天一起看完发射直播，记得告诉我你的感受。',
+    sourceKey: 'user:trigger',
+    occurredAt: '2026-11-28T11:59:00.000Z',
+    writeMode: 'auto',
+  })
+  const dispose = await apply(ctx, { root })
+
+  call('ok-one', '发射看得我好激动。')
+  await result('ok-one', { ok: true, sent: 1, failed: 0 })
+  call('ok-many', JSON.stringify(['第一句确实看得很清楚。', '火焰拖尾特别亮。']))
+  await result('ok-many', { ok: true, sent: 2, failed: 0 })
+  call('alias-message', 'message 别名已正常送达。', { argument: 'message' })
+  await result('alias-message', { ok: true, sent: 1, failed: 0 })
+  call('alias-text', 'text 别名已正常送达。', { argument: 'text' })
+  await result('alias-text', { ok: true, sent: 1, failed: 0 })
+  call('alias-content', 'content 别名已正常送达。', { argument: 'content' })
+  await result('alias-content', { ok: true, sent: 1, failed: 0 })
+  call('partial', ['这条确认发出。', '这条不能猜测。'])
+  await result('partial', { ok: true, sent: 1, failed: 1 })
+  call('error', '失败的回复')
+  await result('error', { ok: false, error: 'denied' }, { isError: true })
+  call('wrong-turn', '错回合不能录入')
+  await result('wrong-turn', { ok: true, sent: 1, failed: 0 }, { turn: 10 })
+  call('duplicate', '成功回执可重放但不可重复写')
+  await result('duplicate', { ok: true, sent: 1, failed: 0 })
+  await result('duplicate', { ok: true, sent: 1, failed: 0 })
+  await handlers.get('session/flush')(session)
+  dispose()
+
+  const restored = await new MemoryEngine(root).init()
+  const outbound = restored.turns.filter((turn) => turn.sourceKind === 'qq-outbound-message')
+  assert.deepEqual(outbound.map((turn) => turn.text), [
+    '发射看得我好激动。',
+    '第一句确实看得很清楚。',
+    '火焰拖尾特别亮。',
+    'message 别名已正常送达。',
+    'text 别名已正常送达。',
+    'content 别名已正常送达。',
+    '成功回执可重放但不可重复写',
+  ])
+  assert.ok(outbound.every((turn) => turn.speaker === 'assistant'))
+  assert.equal(restored.list().length, 1, 'context-only 出站旁证不得产生记忆候选')
+  const context = restored.contextForMemory(restored.list()[0])
+  assert.deepEqual(context.map(({ speaker, text, relation }) => [speaker, text, relation]), [
+    ['user', '小鱼，今天一起看完发射直播，记得告诉我你的感受。', 'evidence'],
+    ['assistant', '发射看得我好激动。', 'response'],
+    ['assistant', '第一句确实看得很清楚。', 'response'],
+    ['assistant', '火焰拖尾特别亮。', 'response'],
+    ['assistant', 'message 别名已正常送达。', 'response'],
+    ['assistant', 'text 别名已正常送达。', 'response'],
+    ['assistant', 'content 别名已正常送达。', 'response'],
+    ['assistant', '成功回执可重放但不可重复写', 'response'],
+  ])
 })
 
 test('DSH bundle persists a consolidation batch once and keeps the latest concurrent changes', async () => {

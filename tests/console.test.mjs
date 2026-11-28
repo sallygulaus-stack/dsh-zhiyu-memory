@@ -58,8 +58,10 @@ test('记忆观察面板注册网页和只读数据路由', async () => {
   await engine.ingest({
     sessionId: 'session-1',
     speaker: 'assistant',
-    text: '<script>上下文只是旁证</script>',
+    text: '<script>你喜欢先看结论</script>',
     sourceKey: 'console-context-turn',
+    sourceKind: 'qq-outbound-message',
+    occurredAt: '2026-11-22T10:00:05.000Z',
   })
   const routes = new Map()
   const dispose = registerMemoryConsoleRoutes({ ctx: contextFor(routes), engine })
@@ -83,7 +85,7 @@ test('记忆观察面板注册网页和只读数据路由', async () => {
   const data = JSON.parse(dataResponse.body)
   assert.equal(data.memories.length, 1)
   assert.equal(data.memories[0].evidence, '我喜欢先看结论。')
-  assert.equal(data.memories[0].context.at(-1).text, '<script>上下文只是旁证</script>')
+  assert.equal(data.memories[0].context.at(-1).text, '<script>你喜欢先看结论</script>')
   assert.equal(data.memories[0].subcategory, 'response-format')
   assert.equal(data.memories[0].occurredAt, '2026-11-22T10:00:00.000Z')
   assert.equal(data.stats.categoryCounts.preference, 1)
@@ -137,8 +139,9 @@ test('记忆观察面板分类卡片的数字、子类和点击结果不混入�
   await engine.ingest({
     sessionId: 's1',
     speaker: 'assistant',
-    text: '<script>附近上下文</script>',
+    text: '<script>宽带测试结果在这里</script>',
     sourceKey: 'daily-context',
+    sourceKind: 'qq-outbound-message',
   })
   await engine.correct(daily.memory.id, { subcategory: 'daily-only' })
   await engine.ingest({ sessionId: 's1', speaker: 'user', text: '我们一起练过钢琴。', forcedKind: 'relationship' })
@@ -189,8 +192,8 @@ test('记忆观察面板分类卡片的数字、子类和点击结果不混入�
   assert.match(elements.detail.innerHTML, /测试宽带/u)
   assert.match(elements.detail.innerHTML, /上下文旁证，不是记忆事实/u)
   assert.match(elements.detail.innerHTML, /记忆原话 · 用户/u)
-  assert.match(elements.detail.innerHTML, /&lt;script&gt;附近上下文&lt;\/script&gt;/u)
-  assert.doesNotMatch(elements.detail.innerHTML, /<script>附近上下文<\/script>/u)
+  assert.match(elements.detail.innerHTML, /&lt;script&gt;宽带测试结果在这里&lt;\/script&gt;/u)
+  assert.doesNotMatch(elements.detail.innerHTML, /<script>宽带测试结果在这里<\/script>/u)
   assert.match(elements.detail.innerHTML, /收录时间/u)
   buttons.find((button) => button.dataset.kind === 'fact').onclick()
   assert.equal(elements.retention.value, 'durable')
