@@ -1,5 +1,11 @@
 # 更新说明
 
+## 0.1.22 - 2026-11-29
+
+- 当宿主模型可用时，自动录入不再逐句按正则截取裸原话写进 `daily`，改为只保存原始回合，在回合结束且未整理对话达到阈值时由 `consolidateSession` 按段整理成人话日常摘要（保留原话在 `evidence` 与 `sourceTurnIds`）。
+- 修复 `turn-stopping` 里 `turnCount % llmEveryTurns === 0` 在 `reserved2` 多条消息场景下几乎不触发整理的问题，改为按未整理增量回合数触发；整理时优先喂入用户消息与 `qq-outbound-message` 真实出站回复，跳过内部值班总结。
+- `companion_memory` 的 `list` 动作默认隐藏已软删除记忆，传入 `includeDeleted: true` 时仍可审计查看。
+
 ## 0.1.21 - 2026-11-29
 
 - 为 `qq_send_message` 的 `message`、`text`、`content` 参数别名补充兼容；只在完整成功回执后记录真实发出的对话。

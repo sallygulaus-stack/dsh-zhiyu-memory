@@ -1302,3 +1302,109 @@ test('DSH bundle 确认回忆必须指向用户原话并刷新强化锚点', asy
   await engine.confirmRecall(first.memory.id, { confirmationTurnId: confirmation.turn.id })
   assert.equal(engine.memories.get(first.memory.id).lastReinforcedAt !== null, true)
 })
+
+test('DSH bundle 的 list 默认隐藏已软删除记忆，传 includeDeleted 才返回', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'companion-plugin-list-filter-'))
+  let tool = null
+  const ctx = {
+    get: () => undefined,
+    inject: () => {},
+    on: () => () => {},
+    tools: { register: (def) => { tool = def } },
+    systemPrompt: {
+      section: () => {},
+      context: () => {},
+      getSectionOrder: () => 5000,
+      getContextOrder: () => 200,
+    },
+  }
+  const dispose = await apply(ctx, { root })
+  const saved = await tool.execute({ action: 'remember', text: '测试一条稍后软删除的记忆。', kind: 'fact' }, { agent: { id: 's1' } })
+  await tool.execute({ action: 'forget', memoryId: saved.memory.id }, { agent: { id: 's1' } })
+  const defaultList = await tool.execute({ action: 'list' }, { agent: { id: 's1' } })
+  assert.equal(defaultList.memories.some((item) => item.id === saved.memory.id), false)
+  const auditList = await tool.execute({ action: 'list', includeDeleted: true }, { agent: { id: 's1' } })
+  assert.equal(auditList.memories.some((item) => item.id === saved.memory.id && item.status === 'deleted'), true)
+  dispose()
+})
+
+test('DSH bundle 启用 llmDailyOnly 时跳过正则碎句日常写入，并在增量回合达标时按段生成人话 daily', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'companion-plugin-llm-daily-'))
+  let seenTranscript = ''
+  const engine = await new MemoryEngine(root, 6, {
+    timezone: 'Asia/Shanghai',
+    llmDailyOnly: true,
+    llmEveryTurns: 3,
+    llm: {
+      async chatJson(messages) {
+        seenTranscript = messages.at(-1).content
+        const userTurn = engine.turns.find((t) => t.speaker === 'user')
+        const replyTurn = engine.turns.find((t) => t.sourceKind === 'qq-outbound-message')
+        return {
+          value: {
+            memories: [{
+              kind: 'event',
+              speaker: 'user',
+              summary: '11-29 凌晨爸爸要给鱼鱼加饱食度设定，鱼鱼说想试试真饿是什么样，爸爸说那包心疼的。',
+              evidence: '那爸爸得给你做个饱食度设定了',
+              sourceTurnIds: [userTurn.id, replyTurn.id],
+              factKey: 'event:satiety-setting',
+              importance: 0.65,
+            }],
+          },
+          usage: { inputTokens: 100, outputTokens: 60, totalTokens: 160 },
+          model: 'deepseek-flash',
+        }
+      },
+    },
+  }).init()
+
+  const u1 = await engine.ingest({
+    sessionId: 's-daily',
+    speaker: 'user',
+    text: '那爸爸得给你做个饱食度设定了，今天有没有吃饱这种',
+    sourceKey: 'snapshot:s-daily:1',
+    writeMode: 'auto',
+  })
+  assert.equal(u1.candidate, null)
+  assert.equal(engine.list().length, 0)
+
+  await engine.ingest({
+    sessionId: 's-daily',
+    speaker: 'assistant',
+    text: '鱼鱼想试试真饿是什么样',
+    sourceKey: 'qq-send:s-daily:c1:0',
+    sourceKind: 'qq-outbound-message',
+    writeMode: 'context-only',
+  })
+  await engine.ingest({
+    sessionId: 's-daily',
+    speaker: 'user',
+    text: '那包心疼的',
+    sourceKey: 'snapshot:s-daily:2',
+    writeMode: 'auto',
+  })
+  await engine.ingest({
+    sessionId: 's-daily',
+    speaker: 'assistant',
+    text: '内部睡前总结，不应混进对话整理。',
+    sourceKey: 'assistant:s-daily:99',
+    writeMode: 'auto',
+  })
+
+  assert.equal(engine.pendingConsolidationTurns('s-daily').length, 3)
+  const result = await engine.consolidateSession('s-daily')
+  assert.equal(result.extracted, 1)
+  assert.equal(result.rejected, 0)
+  assert.match(seenTranscript, /饱食度设定/u)
+  assert.match(seenTranscript, /想试试真饿是什么样/u)
+  assert.doesNotMatch(seenTranscript, /内部睡前总结/u)
+
+  const [saved] = engine.list()
+  assert.equal(saved.retentionClass, 'daily')
+  assert.equal(saved.status, 'active')
+  assert.equal(saved.visibility, 'recallable')
+  assert.match(saved.summary, /饱食度设定/u)
+  assert.equal(saved.evidence, '那爸爸得给你做个饱食度设定了')
+  assert.equal(engine.pendingConsolidationTurns('s-daily').length, 0)
+})

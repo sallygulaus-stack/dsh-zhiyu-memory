@@ -642,6 +642,7 @@ class MemoryEngine {
     this.timezone = options.timezone || 'UTC'
     this.llm = options.llm ?? null
     this.llmEveryTurns = Math.max(1, Number(options.llmEveryTurns ?? 8))
+    this.llmDailyOnly = Boolean(options.llmDailyOnly)
     this.modelCost = {
       inputPerMillion: Number(options.modelCost?.inputPerMillion || 0),
       outputPerMillion: Number(options.modelCost?.outputPerMillion || 0),
@@ -910,6 +911,9 @@ class MemoryEngine {
     }
     this.turns.push(turn)
     if (writeMode === 'context-only') return { stored: true, candidate: null, turn }
+    if (writeMode === 'auto' && this.llm && this.llmDailyOnly) {
+      return { stored: true, candidate: null, turn }
+    }
     const kind = ['fact', 'preference', 'relationship', 'emotion', 'commitment', 'event'].includes(forcedKind)
       ? forcedKind
       : classify(value, speaker)
@@ -1443,27 +1447,58 @@ class MemoryEngine {
     return { count }
   }
 
+  pendingConsolidationTurns(sessionId) {
+    const sessionTurns = this.turns
+      .filter((turn) => turn.sessionId === sessionId && !this.purgedTurnIds.has(turn.id))
+    const hasOutbound = sessionTurns.some((turn) => turn.sourceKind === 'qq-outbound-message')
+    const cursor = this.consolidationCursors[sessionId]
+    const cursorIndex = cursor ? sessionTurns.findIndex((turn) => turn.id === cursor) : -1
+    const afterCursor = cursorIndex >= 0 ? sessionTurns.slice(cursorIndex + 1) : sessionTurns
+    return afterCursor.filter((turn) => (
+      !isRuntimeInjection(turn.text, turn.speaker)
+      && !turn.sourceKey?.startsWith('tool:')
+      && (turn.speaker === 'user'
+        || turn.sourceKind === 'qq-outbound-message'
+        || (!hasOutbound && turn.speaker === 'assistant'))
+    ))
+  }
+
   async consolidateSession(sessionId, { maxChars = 10_000 } = {}) {
     if (!this.llm) return { extracted: 0, rejected: 0, reason: 'no-llm' }
-    const allTurns = this.turns
-      .filter((turn) => turn.sessionId === sessionId && !this.purgedTurnIds.has(turn.id))
-    const cursor = this.consolidationCursors[sessionId]
-    const cursorIndex = cursor ? allTurns.findIndex((turn) => turn.id === cursor) : -1
-    const turns = cursorIndex >= 0 ? allTurns.slice(cursorIndex + 1) : allTurns
+    const turns = this.pendingConsolidationTurns(sessionId)
     if (!turns.length) return { extracted: 0, rejected: 0, reason: 'no-turns' }
+    const formatTime = (iso) => {
+      if (!iso) return ''
+      try {
+        const parts = new Intl.DateTimeFormat('en-CA', {
+          timeZone: this.timezone || 'Asia/Shanghai',
+          month: '2-digit',
+          day: '2-digit',
+          hour: '2-digit',
+          minute: '2-digit',
+          hour12: false,
+        }).formatToParts(new Date(iso))
+        const get = (type) => parts.find((p) => p.type === type)?.value || ''
+        return `${get('month')}-${get('day')} ${get('hour')}:${get('minute')}`
+      } catch {
+        return String(iso).slice(5, 16)
+      }
+    }
     const transcript = turns
-      .map((turn) => `[${turn.id}] ${turn.speaker === 'user' ? '用户' : '助手'}：${turn.text}`)
+      .map((turn) => `[${turn.id}] [${formatTime(turn.occurredAt || turn.recordedAt)}] ${turn.speaker === 'user' ? '用户' : '助手'}：${turn.text}`)
       .join('\n')
       .slice(0, maxChars)
     const messages = [
       {
         role: 'system',
         content: [
-          '你是陪伴型 AI 的长期记忆整理员，不是聊天角色。',
-          '只提取未来仍有价值的事实、偏好、关系事件、情绪状态和承诺。',
-          '不要记录问题、寒暄、模型猜测或没有证据的内容。',
-          '每条必须给出 sourceTurnIds，并且 evidence 必须是对应原话的连续片段。',
-          '输出严格 JSON：{"memories":[{"kind":"fact|preference|relationship|emotion|commitment|event","subcategory":"可选子类","speaker":"user|assistant|both","summary":"短句","evidence":"原话片段","sourceTurnIds":["turn_id"],"factKey":"稳定对象.方面或空","importance":0到1}]}。',
+          '你是陪伴型 AI（沈知鱼/鱼鱼）的日常记忆整理员，不是聊天角色。',
+          '任务：把下面这段连续对话整理成 0 到 3 条简短、自然的人话日常记忆（summary），只写入日常短期层。',
+          '要求：',
+          '1. summary 要写成有头有尾的一句人话，写清时间段、对方做了或说了什么、鱼鱼怎么回应、结果怎样（例：「11-29 凌晨爸爸要给鱼鱼加饱食度设定，鱼鱼说想试试真饿是什么样，爸爸说那包心疼的。」）。不要把单句裸原话直接原封不动抄进 summary。',
+          '2. 严禁记录寒暄、语气词、无上下文的碎句、纯开玩笑/嘴炮、修 Bug 或工具调试过程；绝不把玩笑标成 commitment。没有值得记的内容就输出 {"memories":[]}。',
+          '3. 每条必须给出 sourceTurnIds（可包含同一段对话里相关的多条回合 ID），并且 evidence 必须是其中某条原话的连续子串（原话只留在 evidence 字段作底证）。',
+          '输出严格 JSON：{"memories":[{"kind":"fact|preference|relationship|emotion|commitment|event","subcategory":"可选子类","speaker":"user|assistant|both","summary":"一句人话日常摘要","evidence":"原话连续片段","sourceTurnIds":["turn_id"],"factKey":"稳定对象.方面","importance":0到1}]}。',
         ].join('\n'),
       },
       { role: 'user', content: transcript },
@@ -1517,22 +1552,17 @@ class MemoryEngine {
       const firstSource = sources.reduce((first, turn) => turn.occurredAt < first.occurredAt ? turn : first)
       const occurredAt = firstSource.occurredAt
       const semantic = semanticState(evidence)
-      const inferredKind = classify(evidence, speaker)
-      const effectiveKind = speaker === 'user'
-        && inferredKind
-        && inferredKind !== 'fact'
-        && !(inferredKind === 'commitment' && kind !== 'commitment')
-        ? inferredKind
-        : kind
+      const explicitCommitment = speaker === 'user' && /(请记得|请记住|答应|承诺)/u.test(evidence)
+      const effectiveKind = kind
       const claimType = claimTypeFor(evidence, effectiveKind, speaker)
       const summary = String(raw.summary || evidence).trim()
+      const combinedSourcesText = sources.map((turn) => turn.text).join(' ')
       const summaryGrounded = normalize(summary) === normalize(evidence)
         || (speaker === 'user'
-          && lexicalScore(summary, evidence) >= 0.2
-          && (!inferredKind || inferredKind === effectiveKind || kind === 'commitment')
-          && (keyFor(effectiveKind, summary) === keyFor(effectiveKind, evidence)
-            || effectiveKind === 'relationship'
-            || effectiveKind === 'commitment'))
+          && summary.length >= 6
+          && !(explicitCommitment && effectiveKind !== 'commitment')
+          && (lexicalScore(summary, combinedSourcesText) >= 0.12
+            || lexicalScore(evidence, summary) >= 0.15))
       const candidate = {
         id: `memory_${randomUUID().replaceAll('-', '')}`,
         kind: effectiveKind,
@@ -2005,7 +2035,10 @@ async function apply(ctx, config = {}) {
     config.maxRecall || 6,
     {
       ...config,
+      timezone: config.timezone || 'Asia/Shanghai',
       llm,
+      llmEveryTurns: config.llmEveryTurns ?? 6,
+      llmDailyOnly: config.llmDailyOnly ?? Boolean(llm),
     },
   ).init()
   const latestQuery = new Map()
@@ -2055,6 +2088,7 @@ async function apply(ctx, config = {}) {
       memoryIds: { type: 'json' },
       sessionId: { type: 'string' },
       patch: { type: 'json' },
+      includeDeleted: { type: 'boolean', description: 'Include soft-deleted memories when action=list. Defaults to false.' },
       hard: { type: 'boolean', description: 'Shortcut for deletionMode=purge. Claim-level only: original turns, existing archives and backups remain.' },
       deletionMode: { type: 'string', enum: ['soft-delete', 'recall-block', 'export-exclude', 'purge'], description: 'soft-delete: stop recall. recall-block: stop recall, keep the claim. export-exclude: hide from new archives, still recallable. purge: remove the claim only; original turns, archives and backups remain.' },
     },
@@ -2095,7 +2129,7 @@ async function apply(ctx, config = {}) {
           }),
         }
       }
-      if (args.action === 'list') return { memories: engine.list(true) }
+      if (args.action === 'list') return { memories: engine.list(Boolean(args.includeDeleted)) }
       if (args.action === 'explain') return engine.explain(args.memoryId)
       if (args.action === 'correct') return engine.correct(args.memoryId, args.patch || {})
       if (args.action === 'forget') {
@@ -2269,8 +2303,7 @@ async function apply(ctx, config = {}) {
     }
     assistantSeq.set(sessionId, session.seq)
     await engine.consolidate()
-    const turnCount = engine.turns.filter((turn) => turn.sessionId === sessionId).length
-    if (engine.llm && turnCount > 0 && turnCount % engine.llmEveryTurns === 0) {
+    if (engine.llm && engine.pendingConsolidationTurns(sessionId).length >= engine.llmEveryTurns) {
       await engine.consolidateSession(sessionId)
     }
   })
