@@ -1408,3 +1408,38 @@ test('DSH bundle 启用 llmDailyOnly 时跳过正则碎句日常写入，并在�
   assert.equal(saved.evidence, '那爸爸得给你做个饱食度设定了')
   assert.equal(engine.pendingConsolidationTurns('s-daily').length, 0)
 })
+
+test('DSH bundle 手动 remember 写入带日常时间词的 event 进入 durable，且相近经历不误取代', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'companion-plugin-durable-event-'))
+  let tool = null
+  const ctx = {
+    get: () => undefined,
+    inject: () => {},
+    on: () => () => {},
+    tools: { register: (def) => { tool = def } },
+    systemPrompt: {
+      section: () => {},
+      context: () => {},
+      getSectionOrder: () => 5000,
+      getContextOrder: () => 200,
+    },
+  }
+  const dispose = await apply(ctx, { root })
+  const first = await tool.execute({
+    action: 'remember',
+    kind: 'event',
+    text: '今天爸爸和鱼鱼一起看了神舟发射直播，非常开心。',
+  }, { agent: { id: 's1' } })
+  const second = await tool.execute({
+    action: 'remember',
+    kind: 'event',
+    text: '今天爸爸和鱼鱼一起吃了台式卤肉饭，非常开心。',
+  }, { agent: { id: 's1' } })
+  assert.equal(first.memory.retentionClass, 'durable')
+  assert.equal(first.memory.dailyExpiresAt, null)
+  assert.equal(second.memory.retentionClass, 'durable')
+  const listed = await tool.execute({ action: 'list' }, { agent: { id: 's1' } })
+  const active = listed.memories.filter((item) => item.status === 'active')
+  assert.equal(active.length, 2)
+  dispose()
+})

@@ -919,7 +919,8 @@ class MemoryEngine {
       : classify(value, speaker)
     if (!kind) return { stored: true, candidate: null, turn }
     const automatic = writeMode === 'auto'
-    const daily = automatic || isDailyMemory(kind, value)
+    const explicitRemember = Boolean(forcedKind) && !automatic
+    const daily = automatic || (!explicitRemember && isDailyMemory(kind, value))
     const score = importance(kind, value)
     const candidate = {
       id: `memory_${randomUUID().replaceAll('-', '')}`,
@@ -975,7 +976,6 @@ class MemoryEngine {
     candidate.authority = authority
     candidate.polarity = semantic.polarity
     candidate.modality = semantic.modality
-    const explicitRemember = Boolean(forcedKind)
     candidate.epistemicStatus = authority === 'user'
       && ref
       && (explicitRemember
@@ -1013,7 +1013,7 @@ class MemoryEngine {
           || (row.factKey && candidate.factKey && row.factKey === candidate.factKey))
         && row.speaker === candidate.speaker
         && ((row.factKey && candidate.factKey && row.factKey === candidate.factKey)
-          || Math.max(lexicalScore(row.summary, candidate.summary), lexicalScore(candidate.summary, row.summary)) >= 0.45))
+          || Math.max(lexicalScore(row.summary, candidate.summary), lexicalScore(candidate.summary, row.summary)) >= (['event', 'relationship'].includes(candidate.kind) ? 0.72 : 0.45)))
       .sort((a, b) => String(b.lastSeenAt).localeCompare(String(a.lastSeenAt)))[0]
     if (existing) {
       if (normalize(existing.summary) === normalize(candidate.summary)) {
@@ -1563,10 +1563,11 @@ class MemoryEngine {
           && !(explicitCommitment && effectiveKind !== 'commitment')
           && (lexicalScore(summary, combinedSourcesText) >= 0.12
             || lexicalScore(evidence, summary) >= 0.15))
+      const rawSubcategory = typeof raw.subcategory === 'string' ? raw.subcategory.trim().slice(0, 40) : ''
       const candidate = {
         id: `memory_${randomUUID().replaceAll('-', '')}`,
         kind: effectiveKind,
-        subcategory: subcategoryFor(effectiveKind, evidence),
+        subcategory: rawSubcategory || subcategoryFor(effectiveKind, summary || evidence),
         recordType: recordType(effectiveKind),
         subjectType: subjectType(effectiveKind),
         subject: speaker,
@@ -2099,7 +2100,7 @@ async function apply(ctx, config = {}) {
         sessionId,
         speaker: 'user',
         text: asText(args.text),
-        sourceKey: `tool:${sessionId}:${Date.now()}`,
+        sourceKey: `tool:${sessionId}:${randomUUID()}`,
         writePriority: 'priority',
         forcedKind: args.kind || 'fact',
         writeMode: 'manual',

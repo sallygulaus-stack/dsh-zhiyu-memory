@@ -1,5 +1,11 @@
 # 更新说明
 
+## 0.1.23 - 2026-11-29
+
+- 修复手动 `remember` 写入 `kind=event` 且含日常时间词时被 `isDailyMemory` 误降级到 7 天 `daily` 层的隐患；显式手动记住一律进入 `durable`。
+- 收紧 `event` / `relationship` 类的词面自动取代阈值（`0.45 → 0.72`），避免两件不同经历因共享常用词被静默 `superseded`。
+- `consolidateSession` 优先采纳模型给出的 `subcategory`，减少正则误归类；手动 `remember` 的 `sourceKey` 改用 `randomUUID()`，避免同毫秒连续写入误判重复。
+
 ## 0.1.22 - 2026-11-29
 
 - 当宿主模型可用时，自动录入不再逐句按正则截取裸原话写进 `daily`，改为只保存原始回合，在回合结束且未整理对话达到阈值时由 `consolidateSession` 按段整理成人话日常摘要（保留原话在 `evidence` 与 `sourceTurnIds`）。
