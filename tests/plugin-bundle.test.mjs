@@ -136,22 +136,33 @@ test('DSH bundle 自动注入会带证据和发生时间，不依赖模型主动
   assert.equal((await engine.stats()).autoInjectHitCount, 1)
 })
 
-test('记忆上下文只取来源会话邻近回合，排除原话与其他会话并受长度和数量限制', async () => {
+test('记忆旁证只返回当前证据所属的连续问答，不串入相邻话题', async () => {
   const root = await mkdtemp(join(tmpdir(), 'companion-memory-context-'))
   const engine = await new MemoryEngine(root, 6).init()
-  for (let index = 0; index < 5; index += 1) {
-    await engine.ingest({
-      sessionId: 'source-session',
-      speaker: index % 2 ? 'assistant' : 'user',
-      text: `之前的上下文第${index}条。`,
-      sourceKey: `before-${index}`,
-    })
-  }
-  const saved = await engine.ingest({
+  await engine.ingest({
     sessionId: 'source-session',
     speaker: 'user',
-    text: '2026年11月25日我们第一次一起看了神舟发射。',
-    sourceKey: 'milestone-source',
+    text: '鱼鱼你爱吃大米饭吗？',
+    sourceKey: 'rice-question',
+  })
+  const saved = await engine.ingest({
+    sessionId: 'source-session',
+    speaker: 'assistant',
+    text: '我不爱吃大米饭。',
+    sourceKey: 'rice-answer',
+    forcedKind: 'preference',
+  })
+  await engine.ingest({
+    sessionId: 'source-session',
+    speaker: 'user',
+    text: '昨晚服务器为什么又断开了？',
+    sourceKey: 'unrelated-followup',
+  })
+  await engine.ingest({
+    sessionId: 'source-session',
+    speaker: 'assistant',
+    text: '服务器的网络连接刚才超时了。',
+    sourceKey: 'unrelated-answer',
   })
   await engine.ingest({
     sessionId: 'other-session',
@@ -159,27 +170,21 @@ test('记忆上下文只取来源会话邻近回合，排除原话与其他会�
     text: '不得串进来的另一会话内容。',
     sourceKey: 'other-session-decoy',
   })
-  for (let index = 0; index < 5; index += 1) {
-    await engine.ingest({
-      sessionId: 'source-session',
-      speaker: index % 2 ? 'assistant' : 'user',
-      text: `之后的上下文第${index}条。`,
-      sourceKey: `after-${index}`,
-    })
-  }
 
   const memory = engine.memories.get(saved.memory.id)
+  assert.ok(memory)
   const context = engine.contextForMemory(memory)
-  assert.equal(context.length, 4)
-  assert.deepEqual(context.map((turn) => turn.relation), ['before', 'before', 'after', 'after'])
-  assert.ok(context.every((turn) => turn.text !== memory.evidence))
+  assert.equal(context.length, 2)
+  assert.deepEqual(context.map(({ speaker, text, relation }) => ({ speaker, text, relation })), [
+    { speaker: 'user', text: '鱼鱼你爱吃大米饭吗？', relation: 'prompt' },
+    { speaker: 'assistant', text: '我不爱吃大米饭。', relation: 'evidence' },
+  ])
   assert.ok(context.every((turn) => turn.text.length <= 240))
   assert.ok(context.every((turn) => !turn.text.includes('另一会话')))
-  assert.ok(context.some((turn) => turn.text.includes('之前的上下文第3条')))
-  assert.ok(context.some((turn) => turn.text.includes('之后的上下文第0条')))
-  const limited = engine.contextForMemory(memory, { radius: 4, maxTurns: 2, maxChars: 8 })
-  assert.equal(limited.length, 2)
-  assert.ok(limited.every((turn) => turn.text.length <= 8))
+  assert.ok(context.every((turn) => !turn.text.includes('服务器')))
+  const limited = engine.contextForMemory(memory, { maxTurns: 1, maxChars: 8 })
+  assert.equal(limited.length, 1)
+  assert.equal(limited[0].text, '我不爱吃大米饭。')
 })
 
 test('DSH bundle 只在具体词组匹配时召回能核实聊天原话的木偶迁移条目', async () => {
@@ -739,8 +744,7 @@ test('DSH bundle consumes only live owner QQ waits, deduplicates, and recalls in
   const { hits } = await tool.execute({ action: 'recall', query: '昨晚我们一起看了神舟发射' }, { agent: { session: nextSession } })
   const shenzhou = hits.find((hit) => hit.memory.evidence === second.text)
   assert.ok(shenzhou)
-  assert.ok(shenzhou.memory.context.some((turn) => turn.text === first.text))
-  assert.notEqual(shenzhou.memory.context[0].text, shenzhou.memory.evidence)
+  assert.ok(shenzhou.memory.context.some((turn) => turn.text === shenzhou.memory.evidence))
   assert.deepEqual(JSON.parse(JSON.stringify(hits)), hits)
   dispose()
 

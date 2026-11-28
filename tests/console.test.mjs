@@ -83,7 +83,7 @@ test('记忆观察面板注册网页和只读数据路由', async () => {
   const data = JSON.parse(dataResponse.body)
   assert.equal(data.memories.length, 1)
   assert.equal(data.memories[0].evidence, '我喜欢先看结论。')
-  assert.equal(data.memories[0].context[0].text, '<script>上下文只是旁证</script>')
+  assert.equal(data.memories[0].context.at(-1).text, '<script>上下文只是旁证</script>')
   assert.equal(data.memories[0].subcategory, 'response-format')
   assert.equal(data.memories[0].occurredAt, '2026-11-22T10:00:00.000Z')
   assert.equal(data.stats.categoryCounts.preference, 1)
@@ -134,12 +134,18 @@ test('记忆观察面板分类卡片的数字、子类和点击结果不混入�
     sessionId: 's1', speaker: 'user', text: '我正在测试宽带。', writeMode: 'auto',
     historicalTimeBasis: 'snapshot-captured-at',
   })
+  await engine.ingest({
+    sessionId: 's1',
+    speaker: 'assistant',
+    text: '<script>附近上下文</script>',
+    sourceKey: 'daily-context',
+  })
   await engine.correct(daily.memory.id, { subcategory: 'daily-only' })
   await engine.ingest({ sessionId: 's1', speaker: 'user', text: '我们一起练过钢琴。', forcedKind: 'relationship' })
   await engine.ingest({
     sessionId: 's1',
     speaker: 'user',
-    text: '我们一起学着调音。<script>附近上下文</script>',
+    text: '我们一起学着调音。',
     writeMode: 'auto',
   })
   const routes = new Map()
@@ -153,7 +159,7 @@ test('记忆观察面板分类卡片的数字、子类和点击结果不混入�
   assert.equal(payload.stats.durableCategoryCounts.fact, 1)
   assert.equal(payload.stats.durableCategoryCounts.relationship, 1)
   assert.equal(payload.stats.durableSubcategoryCounts['fact:daily-only'], undefined)
-  assert.match(page.body, /附近对话 · 上下文旁证/u)
+  assert.match(page.body, /来源对话片段 · 上下文旁证/u)
 
   const ids = ['search', 'kind', 'retention', 'categories', 'stats', 'list', 'detail', 'count', 'status', 'events', 'refresh', 'auto']
   const elements = Object.fromEntries(ids.map((id) => [id, { value: '', innerHTML: '', querySelectorAll: () => [] }]))
@@ -182,7 +188,7 @@ test('记忆观察面板分类卡片的数字、子类和点击结果不混入�
   rows.find((row) => row.dataset.id === daily.memory.id).onclick()
   assert.match(elements.detail.innerHTML, /测试宽带/u)
   assert.match(elements.detail.innerHTML, /上下文旁证，不是记忆事实/u)
-  assert.match(elements.detail.innerHTML, /之前 · 用户/u)
+  assert.match(elements.detail.innerHTML, /记忆原话 · 用户/u)
   assert.match(elements.detail.innerHTML, /&lt;script&gt;附近上下文&lt;\/script&gt;/u)
   assert.doesNotMatch(elements.detail.innerHTML, /<script>附近上下文<\/script>/u)
   assert.match(elements.detail.innerHTML, /收录时间/u)

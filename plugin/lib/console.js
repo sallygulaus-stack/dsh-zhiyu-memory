@@ -126,10 +126,11 @@ function renderDetail(){
   const sources=(state.data?.turns??[]).filter(t=>(m.sourceTurnIds??[]).includes(t.id))
   const timeLabel=m.historicalTimeBasis==='snapshot-captured-at'?'收录时间':'发生时间'
   const context=m.context??[]
-  const contextPanel='<h4>附近对话 · 上下文旁证，不是记忆事实</h4>'
+  const contextLabel=t=>({prompt:'提问',response:'回答',evidence:'记忆原话',continuation:'延续'}[t.relation]||'来源')
+  const contextPanel='<h4>来源对话片段 · 上下文旁证，不是记忆事实</h4>'
     +(context.length
-      ?context.map(t=>'<div class="quote">'+esc('['+(t.relation==='before'?'之前':'之后')+' · '+(t.speaker==='user'?'用户':'助手')+'] '+t.text)+'</div>').join('')
-      :'<div class="empty">没有可用的相邻回合；只显示这条记忆的原话。</div>')
+      ?context.map(t=>'<div class="quote">'+esc('['+contextLabel(t)+' · '+(t.speaker==='user'?'用户':'助手')+'] '+t.text)+'</div>').join('')
+      :'<div class="empty">没有可用的来源对话片段；只显示这条记忆的原话。</div>')
   $('detail').innerHTML='<h3>'+esc(m.summary||m.evidence)+'</h3><dl><dt>类型</dt><dd>'+esc(m.kind)+'</dd><dt>子类</dt><dd>'+esc(m.subcategory||'other')+'</dd><dt>保留层</dt><dd>'+esc(retentionLabel(m))+'</dd><dt>状态</dt><dd>'+esc(m.status||'active')+'</dd><dt>说话人</dt><dd>'+esc(m.speaker||m.subject||'—')+'</dd><dt>'+timeLabel+'</dt><dd>'+esc(date(m.occurredAt))+'</dd><dt>记录时间</dt><dd>'+esc(date(m.recordedAt))+'</dd><dt>最近回忆</dt><dd>'+esc(date(m.lastRecalledAt))+'</dd><dt>日常到期</dt><dd>'+esc(date(m.dailyExpiresAt))+'</dd><dt>晋升原因</dt><dd>'+esc(m.promotionReason||'—')+'</dd><dt>鲜活度</dt><dd>'+esc(Number(m.decay??0).toFixed(3))+'</dd><dt>当前强度</dt><dd>'+esc(Number(m.strength??0).toFixed(3))+'</dd><dt>来源会话</dt><dd>'+esc(m.sourceSessionId||'—')+'</dd><dt>来源回合</dt><dd>'+esc((m.sourceTurnIds??[]).join(', ')||'—')+'</dd></dl><h4>记忆原话</h4><div class="quote">'+esc(m.evidence||'没有保存原话证据')+'</div>'+(sources.length?'<div class="quote">'+sources.map(t=>esc('['+(t.speaker||'')+'] '+(t.text||''))).join('\\n')+'</div>':'')+contextPanel
 }
 function renderEvents(){const rows=(state.data?.events??[]).slice().reverse().slice(0,40);$('events').innerHTML=rows.length?rows.map(e=>'<div class="event"><b>'+esc(e.type||'event')+'</b><br><span class="label">'+esc(date(e.at||e.createdAt))+'</span></div>').join(''):'<div class="empty">暂无活动</div>'}

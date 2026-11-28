@@ -1650,7 +1650,7 @@ class MemoryEngine {
     }
   }
 
-  contextForMemory(memory, { radius = 2, maxTurns = 8, maxChars = 240 } = {}) {
+  contextForMemory(memory, { maxTurns = 8, maxChars = 240 } = {}) {
     if (!memory?.sourceSessionId || !Array.isArray(memory.sourceTurnIds) || !memory.sourceTurnIds.length) return []
     const sourceIds = new Set(memory.sourceTurnIds)
     const turns = this.turns
@@ -1658,37 +1658,47 @@ class MemoryEngine {
       .filter(({ turn }) => turn.sessionId === memory.sourceSessionId
         && ['user', 'assistant'].includes(turn.speaker)
         && !this.purgedTurnIds.has(turn.id))
-    const sourceIndexes = turns
-      .map(({ turn }, index) => sourceIds.has(turn.id) ? index : -1)
-      .filter((index) => index >= 0)
-    if (!sourceIndexes.length) return []
-    const nearby = new Map()
-    for (const sourceIndex of sourceIndexes) {
-      for (let offset = -radius; offset <= radius; offset += 1) {
-        if (!offset) continue
-        const entry = turns[sourceIndex + offset]
-        if (!entry || sourceIds.has(entry.turn.id)) continue
-        const distance = Math.abs(offset)
-        const previous = nearby.get(entry.turn.id)
-        if (!previous || distance < previous.distance) {
-          nearby.set(entry.turn.id, {
-            turn: entry.turn,
-            index: entry.index,
-            distance,
-            relation: offset < 0 ? 'before' : 'after',
-          })
-        }
-      }
+    const sources = turns
+      .map((entry, index) => ({ ...entry, index }))
+      .filter(({ turn }) => sourceIds.has(turn.id))
+    if (!sources.length) return []
+
+    // A memory may accumulate several source turns over time. Its current evidence
+    // identifies the episode to show; do not stitch separate repetitions together.
+    const evidence = String(memory.evidence || '')
+    const source = sources.find(({ turn }) => (
+      turn.text === evidence
+      || (evidence && (turn.text.startsWith(evidence) || evidence.startsWith(turn.text)))
+    )) || sources.at(-1)
+    const candidates = source.turn.speaker === 'assistant'
+      ? [{ entry: turns[source.index - 1], relation: 'prompt' }]
+      : turns[source.index + 1]?.turn.speaker === 'assistant'
+        ? [{ entry: turns[source.index + 1], relation: 'response' }]
+        : []
+    const sharedTerms = (left, right) => {
+      const leftTerms = terms(left)
+      const rightTerms = terms(right)
+      return [...leftTerms].filter((term) => term.length > 1 && rightTerms.has(term)).length
     }
-    return [...nearby.values()]
-      .sort((a, b) => a.index - b.index)
-      .slice(0, maxTurns)
-      .map(({ turn, relation }) => ({
-        relation,
-        speaker: turn.speaker,
-        text: String(turn.text || '').slice(0, maxChars),
-        occurredAt: turn.occurredAt ?? null,
-      }))
+    const partner = candidates.find(({ entry }) => (
+      entry
+      && entry.turn.speaker !== source.turn.speaker
+      && (
+        sharedTerms(source.turn.text, entry.turn.text) > 0
+        || (entry.index === source.index - 1 || entry.index === source.index + 1)
+      )
+    ))
+    const snippet = [
+      ...(partner ? [{ ...partner.entry, relation: partner.relation }] : []),
+      { ...source, relation: 'evidence' },
+    ].sort((a, b) => a.index - b.index)
+      .slice(-Math.max(1, maxTurns))
+    return snippet.map(({ turn, relation }) => ({
+      relation,
+      speaker: turn.speaker,
+      text: String(turn.text || '').slice(0, maxChars),
+      occurredAt: turn.occurredAt ?? null,
+    }))
   }
 
   async stats() {
@@ -1886,7 +1896,7 @@ async function apply(ctx, config = {}) {
   ctx.systemPrompt.section({
     name: 'companion-memory-guidance',
     order: (ctx.systemPrompt.getSectionOrder('TOOLS_SDK') ?? 5000) + 10,
-    text: '伴生记忆已启用。插件会在每轮自动检索并注入相关记忆；普通连续性不需要重复调用 recall。记忆工具返回的 context 是来源同会话的相邻对话，只作理解背景的旁证，不是记忆事实；evidence 才是该条记忆保存的原话。只把自动注入或记忆工具返回的内容当作有来源参考；需要完整原话、确认、纠正或删除时再使用记忆工具。工具可用性以本回合工具清单和本回合调用结果为准；历史回合出现过的拒绝或白名单错误，不代表工具当前仍不可用。如果 companion_memory 在本回合工具清单中，遇到用户明确要求记住、纠正事实或补充重要细节时，应直接尝试调用；只有本次调用返回失败，才能说这次没有写入。只有本次工具调用返回成功写入回执（例如 stored=true 且带有记忆 ID），才能说内容已写入长期记忆；仅在聊天中回应或复述不等于持久化。如果用户问以前是否提过某事，而没有相符的记忆或原话，请直接说目前无法确认，不要把推测当成回忆。遇到「还是那样」「上次那套」等指代，能从当前对话或相关记忆接上就自然接话；如果缺少具体线索且没有匹配的注入，先简短问用户指哪一件，不调用 recall 来盲找，不把相近偏好当成发生过的事。用户明确纠正、删除或要求忘记时，以最新要求为准。不要因为一次临时情绪或寒暄就扩大长期记忆。',
+    text: '伴生记忆已启用。插件会在每轮自动检索并注入相关记忆；普通连续性不需要重复调用 recall。记忆工具返回的 context 是围绕当前证据组织的来源对话片段，只作理解背景的旁证，不是记忆事实；evidence 才是该条记忆保存的原话。只把自动注入或记忆工具返回的内容当作有来源参考；需要完整原话、确认、纠正或删除时再使用记忆工具。工具可用性以本回合工具清单和本回合调用结果为准；历史回合出现过的拒绝或白名单错误，不代表工具当前仍不可用。如果 companion_memory 在本回合工具清单中，遇到用户明确要求记住、纠正事实或补充重要细节时，应直接尝试调用；只有本次调用返回失败，才能说这次没有写入。只有本次工具调用返回成功写入回执（例如 stored=true 且带有记忆 ID），才能说内容已写入长期记忆；仅在聊天中回应或复述不等于持久化。如果用户问以前是否提过某事，而没有相符的记忆或原话，请直接说目前无法确认，不要把推测当成回忆。遇到「还是那样」「上次那套」等指代，能从当前对话或相关记忆接上就自然接话；如果缺少具体线索且没有匹配的注入，先简短问用户指哪一件，不调用 recall 来盲找，不把相近偏好当成发生过的事。用户明确纠正、删除或要求忘记时，以最新要求为准。不要因为一次临时情绪或寒暄就扩大长期记忆。',
   })
   ctx.systemPrompt.context({
     name: 'companion-memory-recall',
@@ -1900,7 +1910,7 @@ async function apply(ctx, config = {}) {
 
   ctx.tools.register({
     name: 'companion_memory',
-    description: 'Manage the lightweight companion memory. Use remember for an explicit durable fact or correction, recall for candidate retrieval, confirm_recall only after an explicit confirmation, list/explain for audit, correct/forget/restore for user control, and consolidate for maintenance. A recall hit includes evidence (the saved memory quote) and context (bounded adjacent turns from that same source session, provided only as non-factual background). Deletion levels are separate: soft-delete stops recall, recall-block stops recall but keeps the claim, export-exclude hides it from new archives, and purge removes the claim only — original turns, existing archives and backups are still kept, so purge is NOT a full erasure.',
+    description: 'Manage the lightweight companion memory. Use remember for an explicit durable fact or correction, recall for candidate retrieval, confirm_recall only after an explicit confirmation, list/explain for audit, correct/forget/restore for user control, and consolidate for maintenance. A recall hit includes evidence (the saved memory quote) and context (a minimal continuous source-dialogue snippet around that evidence, provided only as non-factual background). Deletion levels are separate: soft-delete stops recall, recall-block stops recall but keeps the claim, export-exclude hides it from new archives, and purge removes the claim only — original turns, existing archives and backups are still kept, so purge is NOT a full erasure.',
     parameters: {
       action: { type: 'string', required: true, enum: ['remember', 'recall', 'confirm_recall', 'list', 'explain', 'correct', 'forget', 'restore', 'stats', 'consolidate'] },
       text: { type: 'string' },
