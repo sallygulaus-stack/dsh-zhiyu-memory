@@ -491,11 +491,11 @@ test('DSH bundle 日常事件过期后不再自动注入', async () => {
     speaker: 'user',
     text: '今晚一起看神舟发射吧。',
     sourceKey: 'daily-expiry-1',
-    occurredAt: '2026-11-22T10:00:00.000Z',
+    occurredAt: new Date(Date.now() - 86400000).toISOString(),
   })
   const hits = await engine.retrieve('神舟发射', 'daily-expiry', { mode: 'auto' })
   assert.equal(hits.length, 1)
-  result.memory.dailyExpiresAt = '2026-11-20T10:00:00.000Z'
+  result.memory.dailyExpiresAt = new Date(Date.now() - 86400000).toISOString()
   await engine.saveMemory(result.memory, 'test-expiry')
   const expired = await engine.retrieve('神舟发射', 'daily-expiry', { mode: 'auto' })
   assert.equal(expired.length, 0)
@@ -1442,4 +1442,80 @@ test('DSH bundle 手动 remember 写入带日常时间词的 event 进入 durabl
   const active = listed.memories.filter((item) => item.status === 'active')
   assert.equal(active.length, 2)
   dispose()
+})
+
+test('DSH bundle 新会话即使没有 parentSessionId 且只打招呼，也自动带入上一会话接续与近期日常摘要', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'companion-plugin-handoff-'))
+  const engine = await new MemoryEngine(root, 6, { autoSessionHandoff: true }).init()
+  await engine.ingest({
+    sessionId: 'old-session',
+    speaker: 'user',
+    text: '那爸爸去换新对话了，一会儿见',
+    sourceKey: 'snapshot:old-session:1',
+    writeMode: 'auto',
+  })
+  await engine.ingest({
+    sessionId: 'old-session',
+    speaker: 'assistant',
+    text: '去吧，新对话里见，鱼鱼在那边等你',
+    sourceKey: 'qq-send:old-session:c1:0',
+    sourceKind: 'qq-outbound-message',
+    writeMode: 'context-only',
+  })
+  await engine.session('new-session', null)
+  const injected = await engine.context('new-session', '小臭鱼')
+  assert.match(injected, /【上一会话接续】/u)
+  assert.match(injected, /新对话里见/u)
+  assert.equal(engine.events.findLast((event) => event.type === 'auto-inject').parentWindow, true)
+})
+
+test('DSH bundle 整理模型显式关闭思考链，且双向日常摘要不因口语否定词降级为 review', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'companion-plugin-consolidate-daily-'))
+  let seenOptions = null
+  const engine = await new MemoryEngine(root, 6, {
+    llmDailyOnly: true,
+    llm: {
+      async chatJson(_messages, options) {
+        seenOptions = options
+        const u = engine.turns.find((t) => t.speaker === 'user')
+        const a = engine.turns.find((t) => t.sourceKind === 'qq-outbound-message')
+        return {
+          value: {
+            memories: [{
+              kind: 'relationship',
+              speaker: 'both',
+              summary: '11-29 凌晨爸爸说要帮鱼鱼修完记忆，鱼鱼回说完美倒不用，认得出自己就行。',
+              evidence: '完美倒不用，认得出自己就行',
+              sourceTurnIds: [u.id, a.id],
+              factKey: 'relationship:self-identity',
+              importance: 0.6,
+            }],
+          },
+          usage: { inputTokens: 80, outputTokens: 50, totalTokens: 130 },
+          model: 'deepseek-flash',
+        }
+      },
+    },
+  }).init()
+  await engine.ingest({
+    sessionId: 's-chat',
+    speaker: 'user',
+    text: '爸爸继续帮你把记忆修完美',
+    sourceKey: 'snapshot:s-chat:1',
+    writeMode: 'auto',
+  })
+  await engine.ingest({
+    sessionId: 's-chat',
+    speaker: 'assistant',
+    text: '完美倒不用，认得出自己就行',
+    sourceKey: 'qq-send:s-chat:c1:0',
+    sourceKind: 'qq-outbound-message',
+    writeMode: 'context-only',
+  })
+  const result = await engine.consolidateSession('s-chat')
+  assert.equal(seenOptions?.reasoningEffort, 'off')
+  assert.equal(result.extracted, 1)
+  const [saved] = engine.list()
+  assert.equal(saved.status, 'active')
+  assert.equal(saved.visibility, 'recallable')
 })

@@ -643,6 +643,7 @@ class MemoryEngine {
     this.llm = options.llm ?? null
     this.llmEveryTurns = Math.max(1, Number(options.llmEveryTurns ?? 8))
     this.llmDailyOnly = Boolean(options.llmDailyOnly)
+    this.autoSessionHandoff = Boolean(options.autoSessionHandoff)
     this.modelCost = {
       inputPerMillion: Number(options.modelCost?.inputPerMillion || 0),
       outputPerMillion: Number(options.modelCost?.outputPerMillion || 0),
@@ -1328,10 +1329,14 @@ class MemoryEngine {
       skip: OPEN_MEAL_QUERY.test(direct) || (shortContinuation(direct) && !reference),
     })
     const parentContext = this.parentWindowContext(reference)
-    const unclearReference = !reference && !hits.length && !OPEN_MEAL_QUERY.test(direct)
+    const handoffContext = !parentContext && this.autoSessionHandoff
+      ? this.sessionHandoffContext(sessionId, new Set(hits.map(({ memory }) => memory.id)))
+      : ''
+    const unclearReference = !reference && !handoffContext && !hits.length && !OPEN_MEAL_QUERY.test(direct)
       && (shortContinuation(direct) || pastMealQuery(direct))
     const lines = []
     if (parentContext) lines.push(parentContext)
+    if (handoffContext) lines.push(handoffContext)
     if (hits.length) {
       lines.push(
         '【伴生记忆回忆】',
@@ -1360,7 +1365,7 @@ class MemoryEngine {
       retrievalExpanded: retrievalQuery !== originalQuery,
       memoryIds: hits.map(({ memory }) => memory.id),
       hitCount: hits.length,
-      parentWindow: Boolean(parentContext),
+      parentWindow: Boolean(parentContext || handoffContext),
       unclearReference,
       injected: Boolean(context),
       injectedChars: context.length,
@@ -1419,6 +1424,101 @@ class MemoryEngine {
     ].join('\n').slice(0, 1200)
   }
 
+  previousActiveSessionId(sessionId) {
+    const session = this.sessions.get(sessionId)
+    if (session?.parentSessionId && session.parentSessionId !== sessionId) {
+      return session.parentSessionId
+    }
+    const cutoff = Date.now() - PARENT_WINDOW_MAX_AGE_MS
+    for (let index = this.turns.length - 1; index >= 0; index -= 1) {
+      const turn = this.turns[index]
+      if (!turn || turn.sessionId === sessionId) continue
+      if (String(turn.sessionId || '').startsWith('puppet-import-')) continue
+      if (this.purgedTurnIds.has(turn.id)) continue
+      if (turn.sourceKey?.startsWith('tool:')) continue
+      if (turn.speaker !== 'user' && turn.sourceKind !== 'qq-outbound-message') continue
+      if (isRuntimeInjection(turn.text, turn.speaker)) continue
+      const ts = Date.parse(turn.occurredAt || turn.recordedAt || '')
+      if (Number.isFinite(ts) && ts >= cutoff) return turn.sessionId
+    }
+    return null
+  }
+
+  sessionHandoffContext(sessionId, excludeMemoryIds = new Set()) {
+    const currentRealTurns = this.turns.filter((turn) => (
+      turn.sessionId === sessionId
+      && !this.purgedTurnIds.has(turn.id)
+      && !turn.sourceKey?.startsWith('tool:')
+      && (turn.speaker === 'user' || turn.sourceKind === 'qq-outbound-message')
+      && !isRuntimeInjection(turn.text, turn.speaker)
+    ))
+    if (currentRealTurns.length > 6) return ''
+
+    const blockedTurnIds = new Set()
+    for (const memory of this.memories.values()) {
+      if (memory.visibility === 'hidden'
+        || ['deleted', 'hidden'].includes(memory.status)
+        || ['soft-deleted', 'recall-blocked', 'purged'].includes(memory.deletionState)) {
+        for (const id of memory.sourceTurnIds || []) blockedTurnIds.add(id)
+      }
+    }
+
+    const sections = []
+    const prevId = this.previousActiveSessionId(sessionId)
+    if (prevId) {
+      const cutoff = Date.now() - PARENT_WINDOW_MAX_AGE_MS
+      const prevAll = this.turns.filter((turn) => (
+        turn.sessionId === prevId
+        && !this.purgedTurnIds.has(turn.id)
+        && !blockedTurnIds.has(turn.id)
+        && !turn.sourceKey?.startsWith('tool:')
+        && !isRuntimeInjection(turn.text, turn.speaker)
+      ))
+      const hasOutbound = prevAll.some((turn) => turn.sourceKind === 'qq-outbound-message')
+      const prevChat = prevAll
+        .filter((turn) => (
+          (turn.speaker === 'user'
+            || turn.sourceKind === 'qq-outbound-message'
+            || (!hasOutbound && turn.speaker === 'assistant'))
+          && Date.parse(turn.occurredAt || turn.recordedAt || '') >= cutoff
+        ))
+        .slice(-10)
+      if (prevChat.length) {
+        const lines = prevChat.map((turn) => {
+          const who = turn.speaker === 'user' ? '用户' : '助手'
+          const text = String(turn.text || '').replace(/\s+/gu, ' ').slice(0, 140)
+          return `- ${who}：${text}`
+        })
+        sections.push(
+          '【上一会话接续】',
+          '以下是刚结束的上一会话最后几句真实对话，用于新对话无缝衔接（不是永久事实）：',
+          ...lines,
+        )
+      }
+    }
+
+    const dailyCutoff = Date.now() - 48 * 3600 * 1000
+    const recentDaily = [...this.memories.values()]
+      .filter((memory) => (
+        memory.retentionClass === 'daily'
+        && memory.status === 'active'
+        && memory.visibility === 'recallable'
+        && !excludeMemoryIds.has(memory.id)
+        && Date.parse(memory.occurredAt || memory.recordedAt || '') >= dailyCutoff
+      ))
+      .sort((left, right) => String(right.occurredAt || right.recordedAt || '').localeCompare(String(left.occurredAt || left.recordedAt || '')))
+      .slice(0, 5)
+      .reverse()
+    if (recentDaily.length) {
+      sections.push(
+        '【近期日常摘要】',
+        ...recentDaily.map((memory) => `- ${String(memory.summary || '').replace(/\s+/gu, ' ').slice(0, 160)}`),
+      )
+    }
+
+    return sections.join('\n').slice(0, 1600)
+  }
+
   async consolidate() {
     const at = now()
     const time = new Date(at).getTime()
@@ -1463,10 +1563,11 @@ class MemoryEngine {
     ))
   }
 
-  async consolidateSession(sessionId, { maxChars = 10_000 } = {}) {
+  async consolidateSession(sessionId, { maxChars = 8_000, maxTurns = 30 } = {}) {
     if (!this.llm) return { extracted: 0, rejected: 0, reason: 'no-llm' }
-    const turns = this.pendingConsolidationTurns(sessionId)
-    if (!turns.length) return { extracted: 0, rejected: 0, reason: 'no-turns' }
+    const pendingTurns = this.pendingConsolidationTurns(sessionId)
+    if (!pendingTurns.length) return { extracted: 0, rejected: 0, reason: 'no-turns' }
+    const turns = pendingTurns.slice(-Math.max(1, maxTurns))
     const formatTime = (iso) => {
       if (!iso) return ''
       try {
@@ -1505,7 +1606,7 @@ class MemoryEngine {
     ]
     let response
     try {
-      response = await this.llm.chatJson(messages, { temperature: 0, maxTokens: 1400 })
+      response = await this.llm.chatJson(messages, { temperature: 0, maxTokens: 1800, reasoningEffort: 'off' })
     } catch (error) {
       const jsonError = /JSON|解析|parse/i.test(String(error?.message || error))
       this.llmStats.jsonErrors += jsonError ? 1 : 0
@@ -1553,16 +1654,25 @@ class MemoryEngine {
       const occurredAt = firstSource.occurredAt
       const semantic = semanticState(evidence)
       const explicitCommitment = speaker === 'user' && /(请记得|请记住|答应|承诺)/u.test(evidence)
+      const hasUserSource = sources.some((turn) => turn.speaker === 'user')
       const effectiveKind = kind
       const claimType = claimTypeFor(evidence, effectiveKind, speaker)
       const summary = String(raw.summary || evidence).trim()
       const combinedSourcesText = sources.map((turn) => turn.text).join(' ')
       const summaryGrounded = normalize(summary) === normalize(evidence)
-        || (speaker === 'user'
+        || ((speaker === 'user' || hasUserSource)
           && summary.length >= 6
           && !(explicitCommitment && effectiveKind !== 'commitment')
           && (lexicalScore(summary, combinedSourcesText) >= 0.12
             || lexicalScore(evidence, summary) >= 0.15))
+      const dailyDialogueAllowed = hasUserSource
+        && !['question', 'wish', 'hypothetical', 'reported'].includes(semantic.modality)
+      const supported = summaryGrounded && (semantic.epistemicStatus === 'supported' || dailyDialogueAllowed)
+      const recallable = supported
+        && ((semantic.polarity === 'affirmed'
+            && ((speaker === 'user' && (['assertion', 'promise'].includes(semantic.modality) || claimType === 'commitment'))
+              || (speaker === 'assistant' && claimType === 'commitment')))
+          || (dailyDialogueAllowed && ['assertion', 'promise'].includes(semantic.modality)))
       const rawSubcategory = typeof raw.subcategory === 'string' ? raw.subcategory.trim().slice(0, 40) : ''
       const candidate = {
         id: `memory_${randomUUID().replaceAll('-', '')}`,
@@ -1604,14 +1714,8 @@ class MemoryEngine {
         authority: speaker,
         polarity: semantic.polarity,
         modality: semantic.modality,
-        epistemicStatus: summaryGrounded && semantic.epistemicStatus === 'supported' ? 'supported' : 'candidate',
-        visibility: summaryGrounded
-          && semantic.epistemicStatus === 'supported'
-          && semantic.polarity === 'affirmed'
-          && ((speaker === 'user' && (['assertion', 'promise'].includes(semantic.modality) || claimType === 'commitment'))
-            || (speaker === 'assistant' && claimType === 'commitment'))
-          ? 'recallable'
-          : 'evidence-only',
+        epistemicStatus: supported ? 'supported' : 'candidate',
+        visibility: recallable ? 'recallable' : 'evidence-only',
         deletionState: 'live',
         evidenceRefs: [ref],
         source: sourceIds.join(','),
@@ -1979,6 +2083,7 @@ function createDshLlmAdapter(ctx, config = {}) {
         })),
         temperature: options.temperature ?? 0,
         maxTokens: options.maxTokens ?? 800,
+        ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
       }
       const collect = async () => {
         let text = ''
@@ -2040,6 +2145,7 @@ async function apply(ctx, config = {}) {
       llm,
       llmEveryTurns: config.llmEveryTurns ?? 6,
       llmDailyOnly: config.llmDailyOnly ?? Boolean(llm),
+      autoSessionHandoff: config.autoSessionHandoff ?? true,
     },
   ).init()
   const latestQuery = new Map()
@@ -2274,7 +2380,13 @@ async function apply(ctx, config = {}) {
       })
       queryParts.push(text)
     }
-    const query = queryParts.at(-1) || ''
+    const latestSessionUserTurn = engine.turns
+      .filter((turn) => turn.sessionId === sessionId
+        && turn.speaker === 'user'
+        && !turn.sourceKey?.startsWith('tool:')
+        && !isRuntimeInjection(turn.text, turn.speaker))
+      .at(-1)
+    const query = latestSessionUserTurn?.text || queryParts.at(-1) || ''
     latestQuery.set(sessionId, {
       query,
       context: query ? await engine.context(sessionId, query) : '',

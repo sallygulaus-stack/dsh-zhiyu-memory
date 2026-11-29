@@ -1,5 +1,11 @@
 # 更新说明
 
+## 0.1.24 - 2026-11-29
+
+- 修复新对话 `parentSessionId` 为空时完全断档的问题：启用新会话自动接续（`autoSessionHandoff`），自动回溯 48 小时内最近活跃会话的最后 10 条真实双向对话与最近 48 小时活跃日常摘要，哪怕开场只喊一声昵称也能自然衔接。
+- 修复 `reserved2` 模式下 `agent/pre-step` 只拿初始唤醒消息检索的问题：优先使用当前会话最新落盘的用户回合（含 `qq_wait` 刚收到的消息）刷新自动记忆注入。
+- 修复 `consolidateSession` 调模型时因默认思考链耗尽 `maxTokens` 反复报 JSON 解析失败的问题：整理请求显式关闭思考链（`reasoningEffort: 'off'`）、提额至 `1800` 并限制单批最多 30 条回合；同时避免包含用户回合的双向日常摘要因口语否定词被误降级为 `review / evidence-only`。
+
 ## 0.1.23 - 2026-11-29
 
 - 修复手动 `remember` 写入 `kind=event` 且含日常时间词时被 `isDailyMemory` 误降级到 7 天 `daily` 层的隐患；显式手动记住一律进入 `durable`。
