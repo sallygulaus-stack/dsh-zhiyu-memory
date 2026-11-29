@@ -1666,13 +1666,13 @@ class MemoryEngine {
           && (lexicalScore(summary, combinedSourcesText) >= 0.12
             || lexicalScore(evidence, summary) >= 0.15))
       const dailyDialogueAllowed = hasUserSource
-        && !['question', 'wish', 'hypothetical', 'reported'].includes(semantic.modality)
+        && semantic.modality !== 'question'
       const supported = summaryGrounded && (semantic.epistemicStatus === 'supported' || dailyDialogueAllowed)
       const recallable = supported
         && ((semantic.polarity === 'affirmed'
             && ((speaker === 'user' && (['assertion', 'promise'].includes(semantic.modality) || claimType === 'commitment'))
               || (speaker === 'assistant' && claimType === 'commitment')))
-          || (dailyDialogueAllowed && ['assertion', 'promise'].includes(semantic.modality)))
+          || dailyDialogueAllowed)
       const rawSubcategory = typeof raw.subcategory === 'string' ? raw.subcategory.trim().slice(0, 40) : ''
       const candidate = {
         id: `memory_${randomUUID().replaceAll('-', '')}`,
