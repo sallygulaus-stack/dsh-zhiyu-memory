@@ -181,9 +181,9 @@ test('记忆观察面板分类卡片的数字、子类和点击结果不混入�
     document: { getElementById: (id) => elements[id] },
     fetch: async () => ({ ok: true, json: async () => payload }),
   })
-  assert.match(elements.categories.innerHTML, /事实<\/span><strong>1<\/strong>/u)
-  assert.match(elements.categories.innerHTML, /关系<\/span><strong>1<\/strong>/u)
-  assert.match(elements.categories.innerHTML, /日常<\/span><strong>2<\/strong>/u)
+  assert.match(elements.categories.innerHTML, /事实<\/span><\/div><strong>1<\/strong>/u)
+  assert.match(elements.categories.innerHTML, /关系<\/span><\/div><strong>1<\/strong>/u)
+  assert.match(elements.categories.innerHTML, /日常<\/span><\/div><strong>2<\/strong>/u)
   assert.doesNotMatch(elements.categories.innerHTML, /daily-only/u)
   buttons.find((button) => button.dataset.retention === 'daily').onclick()
   assert.equal(rows.length, 2)
@@ -231,4 +231,40 @@ test('记忆观察面板拒绝写请求，不提供未确认的修改入口', as
   await routes.get('/companion-memory/console/data').handler({ method: 'POST', url: '/' }, response)
   assert.equal(response.status, 405)
   assert.deepEqual(JSON.parse(response.body), { error: 'method-not-allowed' })
+})
+
+test('记忆观察面板将软删除条目隔离到已删除分区，不堆积在默认活跃列表', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'companion-console-deleted-'))
+  const engine = await new MemoryEngine(root, 6).init()
+  await engine.ingest({ sessionId: 's1', speaker: 'user', text: '这条会保留在活跃列表。', forcedKind: 'fact' })
+  const doomed = await engine.ingest({ sessionId: 's1', speaker: 'user', text: '这条会被移入已删除分区。', forcedKind: 'fact' })
+  await engine.forget(doomed.memory.id, false, 'soft-delete')
+
+  const routes = new Map()
+  registerMemoryConsoleRoutes({ ctx: contextFor(routes), engine })
+  const page = responseRecorder()
+  const data = responseRecorder()
+  await routes.get('/companion-memory/console').handler({ method: 'GET', url: '/' }, page)
+  await routes.get('/companion-memory/console/data').handler({ method: 'GET', url: '/' }, data)
+  const payload = JSON.parse(data.body)
+
+  const ids = ['search', 'kind', 'retention', 'categories', 'stats', 'list', 'detail', 'count', 'status', 'events', 'refresh', 'auto']
+  const elements = Object.fromEntries(ids.map((id) => [id, { value: '', innerHTML: '', querySelectorAll: () => [] }]))
+  let buttons = []
+  elements.categories.querySelectorAll = () => buttons = Array.from(
+    elements.categories.innerHTML.matchAll(/data-retention="([^"]+)" data-kind="([^"]*)"/gu),
+    ([, retention, kind]) => ({ dataset: { retention, kind } }),
+  )
+  await runInNewContext(page.body.match(/<script>([\s\S]*)<\/script>/u)[1], {
+    URLSearchParams,
+    location: { search: '' },
+    document: { getElementById: (id) => elements[id] },
+    fetch: async () => ({ ok: true, json: async () => payload }),
+  })
+  assert.match(elements.list.innerHTML, /保留在活跃列表/u)
+  assert.doesNotMatch(elements.list.innerHTML, /移入已删除分区/u)
+  assert.match(elements.categories.innerHTML, /已删除<\/span><\/div><strong>1<\/strong>/u)
+  buttons.find((button) => button.dataset.retention === 'deleted').onclick()
+  assert.match(elements.list.innerHTML, /移入已删除分区/u)
+  assert.doesNotMatch(elements.list.innerHTML, /保留在活跃列表/u)
 })

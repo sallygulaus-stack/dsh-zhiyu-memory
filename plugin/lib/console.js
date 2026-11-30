@@ -71,33 +71,85 @@ function memoryConsolePage() {
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>小鱼记忆观察</title>
 <style>
-:root{color-scheme:dark;--bg:#11151a;--panel:#1a2027;--panel2:#202832;--line:#303b47;--text:#edf2f7;--muted:#9ba8b7;--accent:#7dd3c7;--warn:#f5c36a;--danger:#f28b82}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif}
-body.zym-embed main{padding:18px 18px 28px}body.zym-embed header{margin-bottom:14px}body.zym-embed h1{font-size:20px}
-main{max-width:1320px;margin:0 auto;padding:28px 24px 48px}header{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;margin-bottom:22px}
-h1{font-size:25px;line-height:1.2;margin:0 0 5px}p{margin:0;color:var(--muted)}button,input,select{font:inherit;color:inherit;border:1px solid var(--line);background:var(--panel);border-radius:6px;padding:8px 10px}
-button{cursor:pointer}button:hover{border-color:var(--accent)}button:disabled{cursor:wait;opacity:.6}.toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-.stats{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:10px;margin-bottom:18px}.stat{background:var(--panel);border:1px solid var(--line);padding:13px 15px}.stat b{display:block;font-size:22px;margin-top:3px}.label{font-size:12px;color:var(--muted)}
-.categories{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:8px;margin-bottom:18px}.category{min-width:0;text-align:left;background:var(--panel);border:1px solid var(--line);padding:10px 12px;color:var(--text);cursor:pointer}.category:hover,.category.active{border-color:var(--accent);background:var(--panel2)}.category strong{display:block;font-size:18px}.category small{display:block;margin-top:2px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.layout{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(320px,.85fr);gap:14px}.panel{background:var(--panel);border:1px solid var(--line);min-width:0}.panel-head{padding:13px 15px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:10px}.panel-head h2{font-size:16px;margin:0}.filters{display:flex;gap:8px;padding:12px 15px;border-bottom:1px solid var(--line)}.filters input{flex:1;min-width:120px}
-.list{max-height:640px;overflow:auto}.row{padding:13px 15px;border-bottom:1px solid var(--line);cursor:pointer}.row:last-child{border-bottom:0}.row:hover,.row.active{background:var(--panel2)}.row-title{font-weight:600;margin-bottom:4px;word-break:break-word}.row-meta{display:flex;gap:8px;align-items:center;flex-wrap:wrap;color:var(--muted);font-size:12px}.tag{border:1px solid var(--line);border-radius:999px;padding:1px 7px}.tag.live{color:var(--accent)}.tag.daily{color:var(--warn)}.tag.promoted{color:#b9a7ff}.tag.review{color:var(--warn)}.tag.deleted{color:var(--danger)}
-.detail{min-height:300px;padding:15px}.detail h3{font-size:17px;margin:0 0 9px;word-break:break-word}.detail dl{display:grid;grid-template-columns:88px 1fr;gap:7px 10px;margin:0}.detail dt{color:var(--muted)}.detail dd{margin:0;word-break:break-word}.quote{margin:15px 0 0;padding:12px;border-left:3px solid var(--accent);background:var(--panel2);white-space:pre-wrap;word-break:break-word}.events{max-height:230px;overflow:auto;padding:0 15px}.event{padding:9px 0;border-bottom:1px solid var(--line);font-size:12px}.event:last-child{border-bottom:0}.empty{padding:30px 15px;color:var(--muted);text-align:center}.error{color:var(--danger);padding:14px 15px}
-@media(max-width:1100px){.stats,.categories{grid-template-columns:repeat(3,minmax(0,1fr))}}@media(max-width:850px){main{padding:20px 14px 36px}header{align-items:flex-start;flex-direction:column}.stats,.categories{grid-template-columns:repeat(2,minmax(0,1fr))}.layout{grid-template-columns:1fr}.list{max-height:420px}}
+:root{color-scheme:dark;--bg:#0c1016;--bg2:#121821;--panel:#151c26;--panel2:#1b2432;--panel3:#212c3d;--line:rgba(148,163,184,.15);--line-strong:rgba(148,163,184,.28);--text:#eef2f7;--muted:#8d9cb0;--accent:#6ee7d8;--accent-bg:rgba(110,231,216,.11);--warn:#f6c76e;--warn-bg:rgba(246,199,110,.12);--purple:#c4b5fd;--purple-bg:rgba(196,181,253,.12);--danger:#f88e86;--danger-bg:rgba(248,142,134,.12);--radius:12px;--shadow:0 8px 28px rgba(0,0,0,.28)}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;background:radial-gradient(900px 420px at 12% -10%,rgba(110,231,216,.07),transparent 60%),radial-gradient(760px 380px at 88% -8%,rgba(129,140,248,.07),transparent 55%),var(--bg);color:var(--text);font:14px/1.6 system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;-webkit-font-smoothing:antialiased}
+body.zym-embed main{padding:16px 16px 26px}body.zym-embed header{margin-bottom:14px}body.zym-embed h1{font-size:19px}
+main{max-width:1360px;margin:0 auto;padding:28px 24px 52px}
+header{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:22px;padding-bottom:16px;border-bottom:1px solid var(--line)}
+.brand{display:flex;flex-direction:column;gap:4px}
+h1{font-size:24px;font-weight:700;letter-spacing:-.01em;line-height:1.25;margin:0;display:flex;align-items:center;gap:10px}
+h1::before{content:"";width:10px;height:10px;border-radius:999px;background:var(--accent);box-shadow:0 0 12px var(--accent)}
+p{margin:0;color:var(--muted);font-size:13px}
+button,input,select{font:inherit;color:inherit;border:1px solid var(--line);background:var(--panel2);border-radius:9px;padding:8px 12px;transition:border-color .16s ease,background .16s ease,transform .12s ease}
+input:focus,select:focus{outline:none;border-color:var(--accent);background:var(--panel3)}
+button{cursor:pointer}button:hover{border-color:var(--accent);background:var(--panel3)}button:active{transform:translateY(1px)}button:disabled{cursor:wait;opacity:.55}
+.toolbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.toolbar label{display:inline-flex;align-items:center;gap:6px;padding:7px 11px;border-radius:9px;border:1px solid var(--line);background:var(--panel);color:var(--muted);font-size:13px;cursor:pointer}
+.toolbar label:hover{border-color:var(--line-strong);color:var(--text)}
+.stats{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px;margin-bottom:16px}
+.stat{background:linear-gradient(180deg,rgba(255,255,255,.025),rgba(255,255,255,0)),var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:12px 15px}
+.stat b{display:block;font-size:20px;font-weight:700;margin-top:4px;font-variant-numeric:tabular-nums;letter-spacing:-.01em}
+.label{font-size:12px;color:var(--muted)}
+.categories{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-bottom:20px}
+.category{min-width:0;text-align:left;background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:12px 14px;color:var(--text);cursor:pointer;position:relative;overflow:hidden}
+.category:hover{border-color:var(--line-strong);background:var(--panel2)}
+.category.active{border-color:var(--accent);background:linear-gradient(135deg,var(--accent-bg),transparent 65%),var(--panel2);box-shadow:0 0 0 1px rgba(110,231,216,.2)}
+.category.is-deleted.active{border-color:var(--danger);background:linear-gradient(135deg,var(--danger-bg),transparent 65%),var(--panel2);box-shadow:0 0 0 1px rgba(248,142,134,.22)}
+.category.is-deleted strong{color:var(--danger)}
+.category .cat-top{display:flex;align-items:baseline;justify-content:space-between;gap:8px}
+.category span{font-size:13px;font-weight:600;color:var(--muted)}
+.category.active span{color:var(--text)}
+.category strong{display:block;font-size:22px;font-weight:700;font-variant-numeric:tabular-nums;margin-top:2px}
+.category small{display:block;margin-top:4px;font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.layout{display:grid;grid-template-columns:minmax(0,1.32fr) minmax(340px,.88fr);gap:16px;align-items:start}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);min-width:0;box-shadow:var(--shadow);overflow:hidden}
+.panel-head{padding:14px 16px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:10px;background:rgba(255,255,255,.015)}
+.panel-head h2{font-size:15px;font-weight:600;margin:0}
+.filters{display:flex;gap:8px;padding:12px 16px;border-bottom:1px solid var(--line);background:rgba(0,0,0,.12)}
+.filters input{flex:1;min-width:130px}
+.list{max-height:660px;overflow:auto}
+.list::-webkit-scrollbar,.events::-webkit-scrollbar{width:7px}
+.list::-webkit-scrollbar-thumb,.events::-webkit-scrollbar-thumb{background:rgba(148,163,184,.22);border-radius:999px}
+.list::-webkit-scrollbar-thumb:hover,.events::-webkit-scrollbar-thumb:hover{background:rgba(148,163,184,.38)}
+.row{padding:14px 16px;border-bottom:1px solid var(--line);border-left:3px solid transparent;cursor:pointer;transition:background .14s ease,border-color .14s ease}
+.row:last-child{border-bottom:0}.row:hover{background:rgba(255,255,255,.028)}.row.active{background:var(--panel2);border-left-color:var(--accent)}
+.row-title{font-weight:600;font-size:14px;line-height:1.5;margin-bottom:7px;word-break:break-word;color:var(--text)}
+.row-meta{display:flex;gap:6px;align-items:center;flex-wrap:wrap;color:var(--muted);font-size:12px}
+.tag{border:1px solid var(--line);background:rgba(255,255,255,.03);border-radius:999px;padding:1px 8px;font-size:11.5px;line-height:1.5}
+.tag.live{color:var(--accent);border-color:rgba(110,231,216,.3);background:var(--accent-bg)}
+.tag.daily{color:var(--warn);border-color:rgba(246,199,110,.3);background:var(--warn-bg)}
+.tag.promoted{color:var(--purple);border-color:rgba(196,181,253,.32);background:var(--purple-bg)}
+.tag.review{color:var(--warn);border-color:rgba(246,199,110,.35);background:var(--warn-bg)}
+.tag.deleted{color:var(--danger);border-color:rgba(248,142,134,.35);background:var(--danger-bg)}
+.detail{min-height:300px;padding:16px}
+.detail h3{font-size:16px;line-height:1.5;margin:0 0 14px;word-break:break-word}
+.detail h4{font-size:12.5px;font-weight:600;color:var(--muted);text-transform:none;letter-spacing:.02em;margin:18px 0 8px}
+.detail dl{display:grid;grid-template-columns:82px 1fr;gap:8px 12px;margin:0;padding:12px 14px;border-radius:10px;background:rgba(0,0,0,.18);border:1px solid var(--line);font-size:13px}
+.detail dt{color:var(--muted)}.detail dd{margin:0;word-break:break-word;color:var(--text)}
+.quote{margin:8px 0 0;padding:11px 13px;border-radius:9px;border:1px solid var(--line);border-left:3px solid var(--accent);background:var(--panel2);white-space:pre-wrap;word-break:break-word;font-size:13px;line-height:1.6}
+.events{max-height:240px;overflow:auto;padding:4px 16px}
+.event{padding:9px 0;border-bottom:1px solid var(--line);font-size:12.5px;display:flex;justify-content:space-between;align-items:center;gap:10px}
+.event:last-child{border-bottom:0}.event b{font-weight:600}
+.empty{padding:34px 16px;color:var(--muted);text-align:center;font-size:13px}
+.error{color:var(--danger);padding:16px}
+@media(max-width:1100px){.stats{grid-template-columns:repeat(3,minmax(0,1fr))}.categories{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:850px){main{padding:18px 14px 36px}header{align-items:flex-start;flex-direction:column}.stats,.categories{grid-template-columns:repeat(2,minmax(0,1fr))}.layout{grid-template-columns:1fr}.list{max-height:420px}}
 </style>
 </head>
 <body>
 <main>
-<header><div><h1>小鱼记忆观察</h1><p id="status">正在读取记忆库…</p></div><div class="toolbar"><button id="refresh" type="button">刷新</button><label><input id="auto" type="checkbox"> 自动刷新</label></div></header>
+<header><div class="brand"><h1>小鱼记忆观察</h1><p id="status">正在读取记忆库…</p></div><div class="toolbar"><button id="refresh" type="button">刷新</button><label><input id="auto" type="checkbox"> 自动刷新</label></div></header>
 <section id="stats" class="stats"></section>
 <section id="categories" class="categories"></section>
 <section class="layout">
-<div class="panel"><div class="panel-head"><h2>记忆条目</h2><span id="count" class="label"></span></div><div class="filters"><input id="search" type="search" placeholder="搜索摘要、原话或来源"><select id="kind"><option value="">全部类型</option><option value="fact">事实</option><option value="preference">偏好</option><option value="relationship">关系</option><option value="emotion">情绪</option><option value="commitment">承诺</option><option value="event">事件</option></select><select id="retention"><option value="">全部保留层</option><option value="daily">日常记忆</option><option value="promoted">已自动晋升</option><option value="durable">长期记忆</option></select></div><div id="list" class="list"><div class="empty">正在读取…</div></div></div>
-<div><div class="panel"><div class="panel-head"><h2>来源与状态</h2></div><div id="detail" class="detail"><div class="empty">点选左侧记忆查看来源</div></div></div><div class="panel" style="margin-top:14px"><div class="panel-head"><h2>近期活动</h2></div><div id="events" class="events"><div class="empty">暂无活动</div></div></div></div>
+<div class="panel"><div class="panel-head"><h2>记忆条目</h2><span id="count" class="label"></span></div><div class="filters"><input id="search" type="search" placeholder="搜索摘要、原话或来源"><select id="kind"><option value="">全部类型</option><option value="fact">事实</option><option value="preference">偏好</option><option value="relationship">关系</option><option value="emotion">情绪</option><option value="commitment">承诺</option><option value="event">事件</option></select><select id="retention"><option value="">全部活跃记忆</option><option value="daily">日常记忆</option><option value="promoted">已自动晋升</option><option value="durable">长期记忆</option><option value="deleted">已删除</option></select></div><div id="list" class="list"><div class="empty">正在读取…</div></div></div>
+<div><div class="panel"><div class="panel-head"><h2>来源与状态</h2></div><div id="detail" class="detail"><div class="empty">点选左侧记忆查看来源</div></div></div><div class="panel" style="margin-top:16px"><div class="panel-head"><h2>近期活动</h2></div><div id="events" class="events"><div class="empty">暂无活动</div></div></div></div>
 </section>
 </main>
 <script>
 const base=${JSON.stringify(MEMORY_CONSOLE_PATH)},state={data:null,selected:null}
-const categoryLabels={fact:'事实',preference:'偏好',relationship:'关系',emotion:'情绪',commitment:'承诺',event:'事件',daily:'日常'}
+const categoryLabels={fact:'事实',preference:'偏好',relationship:'关系',emotion:'情绪',commitment:'承诺',event:'事件',daily:'日常',deleted:'已删除'}
 const kindLabels={fact:'事实',preference:'偏好',relationship:'关系',emotion:'情绪',commitment:'承诺',event:'事件'}
 const subLabels={other:'其他',milestone:'纪念日','shared-experience':'共同经历',meal:'饮食',conversation:'对话',residence:'住处',schedule:'日程',work:'工作',mood:'心情',sleep:'作息',address:'称呼',plan:'计划',promise:'约定',reminder:'提醒',routine:'习惯',affection:'亲密',health:'健康',conflict:'冲突','response-format':'回答风格',taste:'口味'}
 const statusLabels={active:'生效中',open:'进行中',review:'待确认',superseded:'已取代',deleted:'已删除',faded:'已淡出',expired:'已到期',hidden:'已隐藏'}
@@ -114,14 +166,25 @@ if(new URLSearchParams(location.search).get('embed')==='1')document.body.classLi
 const $=id=>document.getElementById(id)
 const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))
 const date=value=>value?new Date(value).toLocaleString():'—'
-function renderStats(stats){const cost=stats.usage?.estimatedCostCny;const items=[['记忆总数',stats.memories],['活跃记忆',stats.activeMemories],['日常记忆',stats.dailyMemories??0],['已自动晋升',stats.promotedMemories??0],['会话',stats.sessions],['对话回合',stats.turns],['召回次数',stats.recallCount],['自动注入命中',stats.autoInjectHitCount??0],['估算费用',cost==null?'—':'¥'+Number(cost).toFixed(6)]];$('stats').innerHTML=items.map(([k,v])=>'<div class="stat"><span class="label">'+k+'</span><b>'+esc(v)+'</b></div>').join('')}
+function liveMemories(){return (state.data?.memories??[]).filter(m=>m.status!=='deleted')}
+function deletedMemories(){return (state.data?.memories??[]).filter(m=>m.status==='deleted')}
+function renderStats(stats){const cost=stats.usage?.estimatedCostCny;const live=liveMemories();const delCount=deletedMemories().length;const dailyLive=live.filter(m=>m.retentionClass==='daily').length;const items=[['活跃记忆',live.length],['日常记忆',dailyLive],['已删除',delCount],['会话 / 回合',(stats.sessions??0)+' / '+(stats.turns??0)],['自动注入命中',stats.autoInjectHitCount??0],['主动召回',stats.recallCount??0],['已自动晋升',stats.promotedMemories??0],['记忆总数',stats.memories??0],['估算费用',cost==null?'—':'¥'+Number(cost).toFixed(4)]];$('stats').innerHTML=items.map(([k,v])=>'<div class="stat"><span class="label">'+k+'</span><b>'+esc(v)+'</b></div>').join('')}
 function renderCategories(stats){
-  const counts=stats.durableCategoryCounts??{},sub=stats.durableSubcategoryCounts??{}
+  const live=liveMemories(),del=deletedMemories()
+  const durableLive=live.filter(m=>m.retentionClass!=='daily')
+  const dailyLive=live.filter(m=>m.retentionClass==='daily')
+  const subByKind=(kind)=>{
+    const map={}
+    for(const m of durableLive){if(m.kind!==kind)continue;const s=m.subcategory||'other';map[s]=(map[s]||0)+1}
+    return Object.entries(map).sort((a,b)=>b[1]-a[1]).slice(0,3).map(([k,c])=>subText(k)+' '+c).join(' · ')
+  }
   $('categories').innerHTML=Object.entries(categoryLabels).map(([kind,label])=>{
-    const daily=kind==='daily',retention=daily?'daily':'durable',filterKind=daily?'':kind
-    const details=daily?'短期记忆':Object.entries(sub).filter(([key])=>key.startsWith(kind+':')).sort((a,b)=>b[1]-a[1]).slice(0,3).map(([key,count])=>subText(key.split(':')[1])+' '+count).join(' · ')
+    const isDaily=kind==='daily',isDel=kind==='deleted'
+    const retention=isDel?'deleted':isDaily?'daily':'durable',filterKind=(isDaily||isDel)?'':kind
+    const count=isDel?del.length:isDaily?dailyLive.length:durableLive.filter(m=>m.kind===kind).length
+    const details=isDel?'软删除回收区（保留原话）':isDaily?'7 天自然衰减短期记忆':(subByKind(kind)||'暂无子类')
     const active=$('retention').value===retention&&$('kind').value===filterKind
-    return '<button class="category '+(active?'active':'')+'" type="button" aria-pressed="'+active+'" data-retention="'+retention+'" data-kind="'+filterKind+'"><span>'+esc(label)+'</span><strong>'+esc(daily?(stats.dailyMemories??0):(counts[kind]??0))+'</strong><small>'+esc(details||'暂无子类')+'</small></button>'
+    return '<button class="category '+(isDel?'is-deleted ':'')+(active?'active':'')+'" type="button" aria-pressed="'+active+'" data-retention="'+retention+'" data-kind="'+filterKind+'"><div class="cat-top"><span>'+esc(label)+'</span></div><strong>'+esc(count)+'</strong><small>'+esc(details)+'</small></button>'
   }).join('')
   $('categories').querySelectorAll('button').forEach(button=>button.onclick=()=>{
     $('kind').value=button.dataset.kind
@@ -130,8 +193,17 @@ function renderCategories(stats){
   })
 }
 function retentionLabel(m){if(m.retentionClass==='durable'&&m.promotionReason==='user-requested-milestone')return '长期记忆 · 纪念';if(m.promotionState==='promoted')return '已自动晋升';if(m.retentionClass==='daily')return '日常记忆';return '长期记忆'}
-function visible(){const q=$('search').value.trim().toLowerCase(),kind=$('kind').value,retention=$('retention').value;return (state.data?.memories??[]).filter(m=>(!kind||m.kind===kind)&&(!retention||(retention==='promoted'?m.promotionState==='promoted':m.retentionClass===retention))&&(!q||[m.summary,m.evidence,m.id,m.sourceSessionId,m.promotionReason].some(v=>String(v??'').toLowerCase().includes(q))))}
-function renderList(){const rows=visible();$('count').textContent=rows.length+' / '+(state.data?.memories?.length??0);$('list').innerHTML=rows.length?rows.map(m=>'<div class="row '+(m.id===state.selected?'active':'')+'" data-id="'+esc(m.id)+'"><div class="row-title">'+esc(m.summary||m.evidence||'(无摘要)')+'</div><div class="row-meta"><span class="tag">'+esc(kindText(m.kind))+'</span><span class="tag">'+esc(subText(m.subcategory||'other'))+'</span><span class="tag '+(m.retentionClass==='daily'?'daily':m.promotionState==='promoted'?'promoted':'')+'">'+esc(retentionLabel(m))+'</span><span class="tag '+(m.status==='review'?'review':m.status==='deleted'?'deleted':'live')+'">'+esc(statusText(m.status||'active'))+'</span><span>'+date(m.recordedAt)+'</span></div></div>').join(''):'<div class="empty">没有符合条件的记忆</div>';$('list').querySelectorAll('.row').forEach(el=>el.onclick=()=>{state.selected=el.dataset.id;renderList();renderDetail()})}
+function visible(){
+  const q=$('search').value.trim().toLowerCase(),kind=$('kind').value,retention=$('retention').value
+  const pool=retention==='deleted'?deletedMemories():liveMemories()
+  return pool.filter(m=>(!kind||m.kind===kind)&&(!retention||retention==='deleted'||(retention==='promoted'?m.promotionState==='promoted':m.retentionClass===retention))&&(!q||[m.summary,m.evidence,m.id,m.sourceSessionId,m.promotionReason].some(v=>String(v??'').toLowerCase().includes(q))))
+}
+function renderList(){
+  const rows=visible(),isDel=$('retention').value==='deleted',totalPool=isDel?deletedMemories().length:liveMemories().length
+  $('count').textContent=(isDel?'已删除 ':'活跃 ')+rows.length+' / '+totalPool
+  $('list').innerHTML=rows.length?rows.map(m=>'<div class="row '+(m.id===state.selected?'active':'')+'" data-id="'+esc(m.id)+'"><div class="row-title">'+esc(m.summary||m.evidence||'(无摘要)')+'</div><div class="row-meta"><span class="tag">'+esc(kindText(m.kind))+'</span><span class="tag">'+esc(subText(m.subcategory||'other'))+'</span><span class="tag '+(m.retentionClass==='daily'?'daily':m.promotionState==='promoted'?'promoted':'')+'">'+esc(retentionLabel(m))+'</span><span class="tag '+(m.status==='review'?'review':m.status==='deleted'?'deleted':'live')+'">'+esc(statusText(m.status||'active'))+'</span><span>'+date(m.recordedAt)+'</span></div></div>').join(''):'<div class="empty">'+(isDel?'暂无已删除记忆':'没有符合条件的记忆')+'</div>'
+  $('list').querySelectorAll('.row').forEach(el=>el.onclick=()=>{state.selected=el.dataset.id;renderList();renderDetail()})
+}
 function renderDetail(){
   const m=(state.data?.memories??[]).find(x=>x.id===state.selected)
   if(!m){$('detail').innerHTML='<div class="empty">点选左侧记忆查看来源</div>';return}
@@ -145,7 +217,7 @@ function renderDetail(){
       :'<div class="empty">没有可用的来源对话片段；只显示这条记忆的原话。</div>')
   $('detail').innerHTML='<h3>'+esc(m.summary||m.evidence)+'</h3><dl><dt>类型</dt><dd>'+esc(kindText(m.kind))+'</dd><dt>子类</dt><dd>'+esc(subText(m.subcategory||'other'))+'</dd><dt>保留层</dt><dd>'+esc(retentionLabel(m))+'</dd><dt>状态</dt><dd>'+esc(statusText(m.status||'active'))+'</dd><dt>说话人</dt><dd>'+esc(speakerText(m.speaker||m.subject))+'</dd><dt>'+timeLabel+'</dt><dd>'+esc(date(m.occurredAt))+'</dd><dt>记录时间</dt><dd>'+esc(date(m.recordedAt))+'</dd><dt>最近回忆</dt><dd>'+esc(date(m.lastRecalledAt))+'</dd><dt>日常到期</dt><dd>'+esc(date(m.dailyExpiresAt))+'</dd><dt>晋升原因</dt><dd>'+esc(promoText(m.promotionReason))+'</dd><dt>鲜活度</dt><dd>'+esc(Number(m.decay??0).toFixed(3))+'</dd><dt>当前强度</dt><dd>'+esc(Number(m.strength??0).toFixed(3))+'</dd><dt>来源会话</dt><dd>'+esc(m.sourceSessionId||'—')+'</dd><dt>来源回合</dt><dd>'+esc((m.sourceTurnIds??[]).join(', ')||'—')+'</dd></dl><h4>记忆原话</h4><div class="quote">'+esc(m.evidence||'没有保存原话证据')+'</div>'+(sources.length?'<div class="quote">'+sources.map(t=>esc('['+speakerText(t.speaker)+'] '+(t.text||''))).join('\\n')+'</div>':'')+contextPanel
 }
-function renderEvents(){const rows=(state.data?.events??[]).slice().reverse().slice(0,40);$('events').innerHTML=rows.length?rows.map(e=>'<div class="event"><b>'+esc(eventText(e.type))+'</b><br><span class="label">'+esc(date(e.at||e.createdAt))+'</span></div>').join(''):'<div class="empty">暂无活动</div>'}
+function renderEvents(){const rows=(state.data?.events??[]).slice().reverse().slice(0,40);$('events').innerHTML=rows.length?rows.map(e=>'<div class="event"><b>'+esc(eventText(e.type))+'</b><span class="label">'+esc(date(e.at||e.createdAt))+'</span></div>').join(''):'<div class="empty">暂无活动</div>'}
 function applyFilters(){
   if(state.selected&&!visible().some(m=>m.id===state.selected))state.selected=null
   renderCategories(state.data?.stats??{})
