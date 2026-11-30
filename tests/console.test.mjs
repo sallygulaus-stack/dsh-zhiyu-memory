@@ -268,3 +268,56 @@ test('记忆观察面板将软删除条目隔离到已删除分区，不堆积�
   assert.match(elements.list.innerHTML, /移入已删除分区/u)
   assert.doesNotMatch(elements.list.innerHTML, /保留在活跃列表/u)
 })
+
+test('记忆观察面板支持带确认的软删除/恢复与自定义整理模型配置（密钥脱敏）', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'companion-console-actions-'))
+  const engine = await new MemoryEngine(root, 6).init()
+  const saved = await engine.ingest({ sessionId: 's1', speaker: 'user', text: '测试可删除可恢复记忆。', forcedKind: 'fact' })
+  const routes = new Map()
+  registerMemoryConsoleRoutes({ ctx: contextFor(routes), engine })
+
+  const unconfirmed = responseRecorder()
+  await routes.get('/companion-memory/console/action').handler({
+    method: 'POST',
+    body: { action: 'soft-delete', memoryId: saved.memory.id },
+  }, unconfirmed)
+  assert.equal(unconfirmed.status, 400)
+
+  const delRes = responseRecorder()
+  await routes.get('/companion-memory/console/action').handler({
+    method: 'POST',
+    body: { action: 'soft-delete', memoryId: saved.memory.id, confirm: true },
+  }, delRes)
+  assert.equal(delRes.status, 200)
+  assert.equal(engine.memories.get(saved.memory.id).status, 'deleted')
+
+  const restoreRes = responseRecorder()
+  await routes.get('/companion-memory/console/action').handler({
+    method: 'POST',
+    body: { action: 'restore', memoryId: saved.memory.id, confirm: true },
+  }, restoreRes)
+  assert.equal(restoreRes.status, 200)
+  assert.equal(engine.memories.get(saved.memory.id).status, 'active')
+
+  const saveCfg = responseRecorder()
+  await routes.get('/companion-memory/console/llm-config').handler({
+    method: 'POST',
+    body: {
+      action: 'save',
+      mode: 'custom',
+      baseUrl: 'https://example.invalid/v1',
+      model: 'test-model',
+      apiKey: 'sk-secret-1234567890',
+    },
+  }, saveCfg)
+  assert.equal(saveCfg.status, 200)
+  const cfgPayload = JSON.parse(saveCfg.body)
+  assert.equal(cfgPayload.llmConfig.mode, 'custom')
+  assert.equal(cfgPayload.llmConfig.hasApiKey, true)
+  assert.doesNotMatch(saveCfg.body, /sk-secret-1234567890/)
+
+  const restarted = await new MemoryEngine(root, 6).init()
+  assert.equal(restarted.llmConfig.mode, 'custom')
+  assert.equal(restarted.llmConfig.model, 'test-model')
+  assert.equal(restarted.llmConfig.apiKey, 'sk-secret-1234567890')
+})

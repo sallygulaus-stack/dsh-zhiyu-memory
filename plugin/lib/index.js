@@ -641,6 +641,8 @@ class MemoryEngine {
     this.semanticThreshold = Number(options.semanticThreshold ?? DEFAULT_SEMANTIC_THRESHOLD)
     this.timezone = options.timezone || 'UTC'
     this.llm = options.llm ?? null
+    this.followLlm = options.followLlm ?? options.llm ?? null
+    this.llmConfig = { mode: 'follow', baseUrl: '', apiKey: '', model: '' }
     this.llmEveryTurns = Math.max(1, Number(options.llmEveryTurns ?? 8))
     this.llmDailyOnly = Boolean(options.llmDailyOnly)
     this.autoSessionHandoff = Boolean(options.autoSessionHandoff)
@@ -704,6 +706,19 @@ class MemoryEngine {
     } catch (error) {
       if (error?.code !== 'ENOENT') throw error
     }
+    try {
+      const savedLlm = JSON.parse(await readFile(join(this.root, 'llm-config.json'), 'utf8'))
+      if (savedLlm && typeof savedLlm === 'object') {
+        this.llmConfig = {
+          mode: savedLlm.mode === 'custom' ? 'custom' : 'follow',
+          baseUrl: String(savedLlm.baseUrl || '').trim(),
+          apiKey: String(savedLlm.apiKey || '').trim(),
+          model: String(savedLlm.model || '').trim(),
+        }
+      }
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error
+    }
     this.metricsRows = await this.readJsonl('metrics.jsonl')
     for (const row of this.metricsRows) {
       if (row.kind !== 'model-call') continue
@@ -725,6 +740,73 @@ class MemoryEngine {
       }
     }
     return this
+  }
+
+  getLlmConfigPublic() {
+    const cfg = this.llmConfig || { mode: 'follow', baseUrl: '', apiKey: '', model: '' }
+    const key = String(cfg.apiKey || '')
+    const masked = key.length > 8 ? `${key.slice(0, 4)}…${key.slice(-4)}` : key ? '已配置' : ''
+    return {
+      mode: cfg.mode === 'custom' ? 'custom' : 'follow',
+      baseUrl: String(cfg.baseUrl || ''),
+      model: String(cfg.model || ''),
+      hasApiKey: Boolean(key),
+      apiKeyMasked: masked,
+    }
+  }
+
+  async saveLlmConfig(patch = {}) {
+    const prev = this.llmConfig || { mode: 'follow', baseUrl: '', apiKey: '', model: '' }
+    const mode = patch.mode === 'custom' ? 'custom' : 'follow'
+    const baseUrl = patch.baseUrl !== undefined ? String(patch.baseUrl || '').trim() : prev.baseUrl
+    const model = patch.model !== undefined ? String(patch.model || '').trim() : prev.model
+    const rawKey = patch.apiKey !== undefined ? String(patch.apiKey || '').trim() : ''
+    const apiKey = patch.clearApiKey === true ? '' : (rawKey || prev.apiKey)
+    if (mode === 'custom' && (!baseUrl || !model || !apiKey)) {
+      throw new Error('自定义模型必须填写接口地址、模型名称和 API Key')
+    }
+    this.llmConfig = { mode, baseUrl, apiKey, model }
+    await mkdir(this.root, { recursive: true })
+    const filePath = join(this.root, 'llm-config.json')
+    await writeFile(filePath, `${JSON.stringify(this.llmConfig, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
+    return this.getLlmConfigPublic()
+  }
+
+  async testLlmConfig(override = {}) {
+    const prev = this.llmConfig || { mode: 'follow', baseUrl: '', apiKey: '', model: '' }
+    const mode = override.mode === 'custom' ? 'custom' : (override.mode === 'follow' ? 'follow' : prev.mode)
+    const started = Date.now()
+    try {
+      let adapter = null
+      if (mode === 'custom') {
+        const baseUrl = String(override.baseUrl ?? prev.baseUrl ?? '').trim()
+        const model = String(override.model ?? prev.model ?? '').trim()
+        const apiKey = String(override.apiKey || '').trim() || prev.apiKey
+        if (!baseUrl || !model || !apiKey) {
+          return { ok: false, mode, error: '请先填写完整的接口地址、模型名称和 API Key' }
+        }
+        adapter = createOpenAiCompatibleLlmAdapter({ baseUrl, apiKey, model })
+      } else {
+        adapter = this.followLlm || this.llm
+        if (!adapter) return { ok: false, mode, error: '当前宿主未提供默认模型通道' }
+      }
+      const res = await adapter.chatJson([
+        { role: 'user', content: '只回复JSON：{"ok":true}' },
+      ], { temperature: 0, maxTokens: 60, reasoningEffort: 'off' })
+      return {
+        ok: true,
+        mode,
+        model: res.model || null,
+        latencyMs: Date.now() - started,
+      }
+    } catch (error) {
+      return {
+        ok: false,
+        mode,
+        latencyMs: Date.now() - started,
+        error: String(error?.message || error).slice(0, 240),
+      }
+    }
   }
 
   async readJsonl(file) {
@@ -2134,20 +2216,99 @@ function resolveMemoryRoot(configured) {
   return resolve(dshHome, raw)
 }
 
+function createOpenAiCompatibleLlmAdapter({ baseUrl, apiKey, model }) {
+  const endpoint = `${String(baseUrl || '').replace(/\/+$/u, '')}/chat/completions`
+  return {
+    async chatJson(messages, options = {}) {
+      const requestBody = {
+        model: options.model || model,
+        messages: messages.map((item) => ({
+          role: item.role,
+          content: Array.isArray(item.content)
+            ? item.content.map((part) => (part?.type === 'text' ? String(part.text ?? '') : '')).join('\n')
+            : String(item.content ?? ''),
+        })),
+        temperature: options.temperature ?? 0,
+        max_tokens: options.maxTokens ?? 1800,
+      }
+      const collect = async () => {
+        const response = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(requestBody),
+        })
+        const raw = await response.text()
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}: ${raw.slice(0, 200)}`)
+        }
+        const parsed = JSON.parse(raw)
+        const choice = parsed?.choices?.[0]
+        const content = choice?.message?.content
+        const text = Array.isArray(content)
+          ? content.map((part) => (typeof part === 'string' ? part : String(part?.text ?? ''))).join('\n')
+          : String(content ?? '')
+        const u = parsed?.usage || null
+        const usage = u ? {
+          inputTokens: Number(u.prompt_tokens ?? u.input_tokens ?? 0),
+          outputTokens: Number(u.completion_tokens ?? u.output_tokens ?? 0),
+          totalTokens: Number(u.total_tokens ?? 0),
+          cacheReadTokens: Number(u.prompt_tokens_details?.cached_tokens ?? 0),
+        } : null
+        return { text, usage, finish: choice?.finish_reason ?? null, model: parsed?.model || requestBody.model }
+      }
+      let attempt = await collect()
+      try {
+        return { ...attempt, value: parseJsonLoose(attempt.text) }
+      } catch (firstError) {
+        attempt = await collect()
+        try {
+          return { ...attempt, value: parseJsonLoose(attempt.text), retried: true }
+        } catch {
+          throw firstError
+        }
+      }
+    },
+  }
+}
+
+function createDynamicLlmAdapter(dshAdapter, getConfig) {
+  return {
+    async chatJson(messages, options = {}) {
+      const cfg = getConfig?.()
+      if (cfg?.mode === 'custom' && cfg.baseUrl && cfg.apiKey && cfg.model) {
+        return createOpenAiCompatibleLlmAdapter(cfg).chatJson(messages, options)
+      }
+      if (!dshAdapter) throw new Error('当前宿主未提供默认模型通道')
+      return dshAdapter.chatJson(messages, options)
+    },
+  }
+}
+
 async function apply(ctx, config = {}) {
-  const llm = createDshLlmAdapter(ctx, config)
+  const followLlm = createDshLlmAdapter(ctx, config)
+  const engineRef = { current: null }
+  const dynamicLlm = createDynamicLlmAdapter(followLlm, () => engineRef.current?.llmConfig)
   const engine = await new MemoryEngine(
     resolveMemoryRoot(config.root),
     config.maxRecall || 6,
     {
       ...config,
       timezone: config.timezone || 'Asia/Shanghai',
-      llm,
+      llm: followLlm ? dynamicLlm : null,
+      followLlm,
       llmEveryTurns: config.llmEveryTurns ?? 6,
-      llmDailyOnly: config.llmDailyOnly ?? Boolean(llm),
+      llmDailyOnly: config.llmDailyOnly ?? Boolean(followLlm),
       autoSessionHandoff: config.autoSessionHandoff ?? true,
     },
   ).init()
+  engineRef.current = engine
+  if (!engine.llm && engine.llmConfig?.mode === 'custom' && engine.llmConfig.baseUrl && engine.llmConfig.apiKey && engine.llmConfig.model) {
+    engine.llm = dynamicLlm
+    engine.llmDailyOnly = config.llmDailyOnly ?? true
+  }
   const latestQuery = new Map()
   const assistantSeq = new Map()
   let consoleDisposed

@@ -123,6 +123,22 @@ button{cursor:pointer}button:hover{border-color:var(--accent);background:var(--p
 .tag.review{color:var(--warn);border-color:rgba(246,199,110,.35);background:var(--warn-bg)}
 .tag.deleted{color:var(--danger);border-color:rgba(248,142,134,.35);background:var(--danger-bg)}
 .detail{min-height:300px;padding:16px}
+.detail-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:14px}
+.detail-head h3{font-size:16px;line-height:1.5;margin:0;word-break:break-word;flex:1}
+.btn-danger{color:var(--danger);border-color:rgba(248,142,134,.35);background:var(--danger-bg);white-space:nowrap;font-size:12.5px;padding:6px 12px}
+.btn-danger:hover{border-color:var(--danger);background:rgba(248,142,134,.2)}
+.btn-restore{color:var(--accent);border-color:rgba(110,231,216,.35);background:var(--accent-bg);white-space:nowrap;font-size:12.5px;padding:6px 12px}
+.btn-restore:hover{border-color:var(--accent);background:rgba(110,231,216,.2)}
+.model-drawer{margin-bottom:18px;background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:16px 18px;box-shadow:var(--shadow);display:none}
+.model-drawer.open{display:block}
+.model-drawer-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px}
+.model-drawer-head h2{margin:0;font-size:15px}
+.model-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-top:10px}
+.field{display:flex;flex-direction:column;gap:5px}
+.field label{font-size:12px;color:var(--muted)}
+.model-actions{display:flex;align-items:center;gap:10px;margin-top:12px;flex-wrap:wrap}
+.model-msg{font-size:12.5px;color:var(--muted)}
+.model-msg.ok{color:var(--accent)}.model-msg.err{color:var(--danger)}
 .detail h3{font-size:16px;line-height:1.5;margin:0 0 14px;word-break:break-word}
 .detail h4{font-size:12.5px;font-weight:600;color:var(--muted);text-transform:none;letter-spacing:.02em;margin:18px 0 8px}
 .detail dl{display:grid;grid-template-columns:82px 1fr;gap:8px 12px;margin:0;padding:12px 14px;border-radius:10px;background:rgba(0,0,0,.18);border:1px solid var(--line);font-size:13px}
@@ -139,7 +155,17 @@ button{cursor:pointer}button:hover{border-color:var(--accent);background:var(--p
 </head>
 <body>
 <main>
-<header><div class="brand"><h1>小鱼记忆观察</h1><p id="status">正在读取记忆库…</p></div><div class="toolbar"><button id="refresh" type="button">刷新</button><label><input id="auto" type="checkbox"> 自动刷新</label></div></header>
+<header><div class="brand"><h1>小鱼记忆观察</h1><p id="status">正在读取记忆库…</p></div><div class="toolbar"><button id="modelToggle" type="button">整理模型：跟随当前</button><button id="refresh" type="button">刷新</button><label><input id="auto" type="checkbox"> 自动刷新</label></div></header>
+<section id="modelDrawer" class="model-drawer">
+<div class="model-drawer-head"><h2>后台日常整理模型设置</h2><span class="label">只影响后台日常整理，不影响小鱼主对话模型</span></div>
+<div class="toolbar"><select id="llmMode"><option value="follow">跟随当前模型（宿主默认）</option><option value="custom">自定义模型（OpenAI 兼容接口）</option></select></div>
+<div id="customFields" class="model-grid" style="display:none">
+<div class="field"><label for="llmBaseUrl">接口地址（Base URL）</label><input id="llmBaseUrl" type="url" placeholder="https://ark.cn-beijing.volces.com/api/plan/v3"></div>
+<div class="field"><label for="llmModel">模型名称（Model ID）</label><input id="llmModel" type="text" placeholder="ark-code-latest"></div>
+<div class="field"><label for="llmApiKey">API Key（留空保持已存密钥）</label><input id="llmApiKey" type="password" placeholder="未配置"></div>
+</div>
+<div class="model-actions"><button id="llmTest" type="button">测试连通</button><button id="llmSave" type="button" class="btn-restore">保存设置</button><span id="llmMsg" class="model-msg"></span></div>
+</section>
 <section id="stats" class="stats"></section>
 <section id="categories" class="categories"></section>
 <section class="layout">
@@ -215,20 +241,85 @@ function renderDetail(){
     +(context.length
       ?context.map(t=>'<div class="quote">'+esc('['+contextLabel(t)+' · '+(t.speaker==='user'?'用户':'助手')+'] '+t.text)+'</div>').join('')
       :'<div class="empty">没有可用的来源对话片段；只显示这条记忆的原话。</div>')
-  $('detail').innerHTML='<h3>'+esc(m.summary||m.evidence)+'</h3><dl><dt>类型</dt><dd>'+esc(kindText(m.kind))+'</dd><dt>子类</dt><dd>'+esc(subText(m.subcategory||'other'))+'</dd><dt>保留层</dt><dd>'+esc(retentionLabel(m))+'</dd><dt>状态</dt><dd>'+esc(statusText(m.status||'active'))+'</dd><dt>说话人</dt><dd>'+esc(speakerText(m.speaker||m.subject))+'</dd><dt>'+timeLabel+'</dt><dd>'+esc(date(m.occurredAt))+'</dd><dt>记录时间</dt><dd>'+esc(date(m.recordedAt))+'</dd><dt>最近回忆</dt><dd>'+esc(date(m.lastRecalledAt))+'</dd><dt>日常到期</dt><dd>'+esc(date(m.dailyExpiresAt))+'</dd><dt>晋升原因</dt><dd>'+esc(promoText(m.promotionReason))+'</dd><dt>鲜活度</dt><dd>'+esc(Number(m.decay??0).toFixed(3))+'</dd><dt>当前强度</dt><dd>'+esc(Number(m.strength??0).toFixed(3))+'</dd><dt>来源会话</dt><dd>'+esc(m.sourceSessionId||'—')+'</dd><dt>来源回合</dt><dd>'+esc((m.sourceTurnIds??[]).join(', ')||'—')+'</dd></dl><h4>记忆原话</h4><div class="quote">'+esc(m.evidence||'没有保存原话证据')+'</div>'+(sources.length?'<div class="quote">'+sources.map(t=>esc('['+speakerText(t.speaker)+'] '+(t.text||''))).join('\\n')+'</div>':'')+contextPanel
+  const isDel=m.status==='deleted'
+  const actionBtn=isDel
+    ?'<button id="memAction" class="btn-restore" type="button">恢复记忆</button>'
+    :'<button id="memAction" class="btn-danger" type="button">软删除</button>'
+  $('detail').innerHTML='<div class="detail-head"><h3>'+esc(m.summary||m.evidence)+'</h3>'+actionBtn+'</div><dl><dt>类型</dt><dd>'+esc(kindText(m.kind))+'</dd><dt>子类</dt><dd>'+esc(subText(m.subcategory||'other'))+'</dd><dt>保留层</dt><dd>'+esc(retentionLabel(m))+'</dd><dt>状态</dt><dd>'+esc(statusText(m.status||'active'))+'</dd><dt>说话人</dt><dd>'+esc(speakerText(m.speaker||m.subject))+'</dd><dt>'+timeLabel+'</dt><dd>'+esc(date(m.occurredAt))+'</dd><dt>记录时间</dt><dd>'+esc(date(m.recordedAt))+'</dd><dt>最近回忆</dt><dd>'+esc(date(m.lastRecalledAt))+'</dd><dt>日常到期</dt><dd>'+esc(date(m.dailyExpiresAt))+'</dd><dt>晋升原因</dt><dd>'+esc(promoText(m.promotionReason))+'</dd><dt>鲜活度</dt><dd>'+esc(Number(m.decay??0).toFixed(3))+'</dd><dt>当前强度</dt><dd>'+esc(Number(m.strength??0).toFixed(3))+'</dd><dt>来源会话</dt><dd>'+esc(m.sourceSessionId||'—')+'</dd><dt>来源回合</dt><dd>'+esc((m.sourceTurnIds??[]).join(', ')||'—')+'</dd></dl><h4>记忆原话</h4><div class="quote">'+esc(m.evidence||'没有保存原话证据')+'</div>'+(sources.length?'<div class="quote">'+sources.map(t=>esc('['+speakerText(t.speaker)+'] '+(t.text||''))).join('\\n')+'</div>':'')+contextPanel
+  const btn=$('memAction')
+  if(btn)btn.onclick=async()=>{
+    const act=isDel?'restore':'soft-delete'
+    const tip=isDel?'确认恢复这条记忆到活跃列表？':'确认将这条记忆移入「已删除」分区？（原始对话保留，随时可恢复）'
+    if(typeof confirm==='function'&&!confirm(tip))return
+    btn.disabled=true
+    try{
+      const resp=await fetch(base+'/action',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:act,memoryId:m.id,confirm:true})})
+      const out=await resp.json().catch(()=>({}))
+      if(!resp.ok)throw new Error(out.error||('HTTP '+resp.status))
+      await load()
+    }catch(err){alert('操作失败：'+err.message)}finally{btn.disabled=false}
+  }
 }
 function renderEvents(){const rows=(state.data?.events??[]).slice().reverse().slice(0,40);$('events').innerHTML=rows.length?rows.map(e=>'<div class="event"><b>'+esc(eventText(e.type))+'</b><span class="label">'+esc(date(e.at||e.createdAt))+'</span></div>').join(''):'<div class="empty">暂无活动</div>'}
+function syncLlmUi(cfg){
+  if(!cfg||!$('llmMode'))return
+  $('llmMode').value=cfg.mode==='custom'?'custom':'follow'
+  $('llmBaseUrl').value=cfg.baseUrl||''
+  $('llmModel').value=cfg.model||''
+  $('llmApiKey').value=''
+  $('llmApiKey').placeholder=cfg.hasApiKey?('已配置（'+cfg.apiKeyMasked+'），留空保持不变'):'填写 API Key'
+  $('customFields').style.display=cfg.mode==='custom'?'grid':'none'
+  $('modelToggle').textContent=cfg.mode==='custom'?('整理模型：自定义 · '+(cfg.model||'未填')):'整理模型：跟随当前'
+}
 function applyFilters(){
   if(state.selected&&!visible().some(m=>m.id===state.selected))state.selected=null
   renderCategories(state.data?.stats??{})
   renderList()
   renderDetail()
 }
-async function load(){ $('refresh').disabled=true;try{const response=await fetch(base+'/data',{cache:'no-store'});if(!response.ok)throw new Error('HTTP '+response.status);state.data=await response.json();$('status').textContent='已连接 · '+date(state.data.generatedAt);renderStats(state.data.stats);applyFilters();renderEvents()}catch(error){$('status').textContent='读取失败';$('list').innerHTML='<div class="error">'+esc(error.message)+'</div>'}finally{$('refresh').disabled=false}}
+async function load(){ $('refresh').disabled=true;try{const response=await fetch(base+'/data',{cache:'no-store'});if(!response.ok)throw new Error('HTTP '+response.status);state.data=await response.json();$('status').textContent='已连接 · '+date(state.data.generatedAt);renderStats(state.data.stats);syncLlmUi(state.data.llmConfig);applyFilters();renderEvents()}catch(error){$('status').textContent='读取失败';$('list').innerHTML='<div class="error">'+esc(error.message)+'</div>'}finally{$('refresh').disabled=false}}
+if($('modelToggle'))$('modelToggle').onclick=()=>$('modelDrawer').classList.toggle('open')
+if($('llmMode'))$('llmMode').onchange=()=>{$('customFields').style.display=$('llmMode').value==='custom'?'grid':'none'}
+if($('llmTest'))$('llmTest').onclick=async()=>{
+  const msg=$('llmMsg');msg.className='model-msg';msg.textContent='正在测试连通性…'
+  $('llmTest').disabled=true
+  try{
+    const resp=await fetch(base+'/llm-config',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:'test',mode:$('llmMode').value,baseUrl:$('llmBaseUrl').value,model:$('llmModel').value,apiKey:$('llmApiKey').value})})
+    const out=await resp.json().catch(()=>({}))
+    if(out.ok){msg.className='model-msg ok';msg.textContent='连通成功 · 模型 '+(out.model||$('llmModel').value||'默认')+' · '+out.latencyMs+'ms'}
+    else{msg.className='model-msg err';msg.textContent='测试失败：'+(out.error||('HTTP '+resp.status))}
+  }catch(err){msg.className='model-msg err';msg.textContent='测试失败：'+err.message}finally{$('llmTest').disabled=false}
+}
+if($('llmSave'))$('llmSave').onclick=async()=>{
+  const msg=$('llmMsg');msg.className='model-msg';msg.textContent='正在保存…'
+  $('llmSave').disabled=true
+  try{
+    const resp=await fetch(base+'/llm-config',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:'save',mode:$('llmMode').value,baseUrl:$('llmBaseUrl').value,model:$('llmModel').value,apiKey:$('llmApiKey').value})})
+    const out=await resp.json().catch(()=>({}))
+    if(!resp.ok)throw new Error(out.error||('HTTP '+resp.status))
+    syncLlmUi(out.llmConfig)
+    msg.className='model-msg ok';msg.textContent='已保存并立即生效'
+  }catch(err){msg.className='model-msg err';msg.textContent='保存失败：'+err.message}finally{$('llmSave').disabled=false}
+}
 $('refresh').onclick=load;$('search').oninput=applyFilters;$('kind').onchange=applyFilters;$('retention').onchange=applyFilters;$('auto').onchange=()=>{if($('auto').checked)window._timer=setInterval(load,10000);else clearInterval(window._timer)};load()
 </script>
 </body>
 </html>`
+}
+
+async function readConsoleJsonBody(req, maxBytes = 32768) {
+  if (req.body && typeof req.body === 'object') return req.body
+  if (typeof req.body === 'string') return JSON.parse(req.body || '{}')
+  const chunks = []
+  let size = 0
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk))
+    size += buf.length
+    if (size > maxBytes) throw new Error('body-too-large')
+    chunks.push(buf)
+  }
+  const text = Buffer.concat(chunks).toString('utf8').trim()
+  return text ? JSON.parse(text) : {}
 }
 
 function registerMemoryConsoleRoutes({ ctx, engine }) {
@@ -274,6 +365,7 @@ function registerMemoryConsoleRoutes({ ctx, engine }) {
       const payload = {
         generatedAt,
         stats: await engine.stats(),
+        llmConfig: typeof engine.getLlmConfigPublic === 'function' ? engine.getLlmConfigPublic() : null,
         memories: engine.list(true).map((memory) => ({
           ...memory,
           context: engine.contextForMemory(memory),
@@ -286,9 +378,74 @@ function registerMemoryConsoleRoutes({ ctx, engine }) {
       sendConsoleJson(res, 200, payload)
     },
   })
+  const action = webServer.register({
+    kind: 'exact',
+    path: `${MEMORY_CONSOLE_PATH}/action`,
+    handler: async (req, res) => {
+      if (!authorize(req, res)) return
+      if (req.method !== 'POST') {
+        sendConsoleJson(res, 405, { error: 'method-not-allowed' })
+        return
+      }
+      try {
+        const body = await readConsoleJsonBody(req)
+        if (body?.confirm !== true) {
+          sendConsoleJson(res, 400, { error: 'confirmation-required' })
+          return
+        }
+        const memoryId = String(body.memoryId || '').trim()
+        if (!memoryId) {
+          sendConsoleJson(res, 400, { error: 'memory-id-required' })
+          return
+        }
+        if (body.action === 'soft-delete') {
+          const memory = await engine.forget(memoryId, false, 'soft-delete')
+          sendConsoleJson(res, 200, { ok: true, memory })
+          return
+        }
+        if (body.action === 'restore') {
+          const memory = await engine.restore(memoryId)
+          sendConsoleJson(res, 200, { ok: true, memory })
+          return
+        }
+        sendConsoleJson(res, 400, { error: 'unsupported-action' })
+      } catch (error) {
+        sendConsoleJson(res, 400, { error: String(error?.message || error) })
+      }
+    },
+  })
+  const llmConfig = webServer.register({
+    kind: 'exact',
+    path: `${MEMORY_CONSOLE_PATH}/llm-config`,
+    handler: async (req, res) => {
+      if (!authorize(req, res)) return
+      if (req.method !== 'POST') {
+        sendConsoleJson(res, 405, { error: 'method-not-allowed' })
+        return
+      }
+      try {
+        const body = await readConsoleJsonBody(req)
+        if (body?.action === 'test') {
+          const result = await engine.testLlmConfig(body)
+          sendConsoleJson(res, result.ok ? 200 : 400, result)
+          return
+        }
+        if (body?.action === 'save') {
+          const saved = await engine.saveLlmConfig(body)
+          sendConsoleJson(res, 200, { ok: true, llmConfig: saved })
+          return
+        }
+        sendConsoleJson(res, 400, { error: 'unsupported-action' })
+      } catch (error) {
+        sendConsoleJson(res, 400, { error: String(error?.message || error) })
+      }
+    },
+  })
   return () => {
     page?.()
     data?.()
+    action?.()
+    llmConfig?.()
   }
 }
 
