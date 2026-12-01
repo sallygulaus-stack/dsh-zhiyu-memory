@@ -129,6 +129,9 @@ button{cursor:pointer}button:hover{border-color:var(--accent);background:var(--p
 .btn-danger:hover{border-color:var(--danger);background:rgba(248,142,134,.2)}
 .btn-restore{color:var(--accent);border-color:rgba(110,231,216,.35);background:var(--accent-bg);white-space:nowrap;font-size:12.5px;padding:6px 12px}
 .btn-restore:hover{border-color:var(--accent);background:rgba(110,231,216,.2)}
+.btn-promote{color:var(--purple);border-color:rgba(196,181,253,.38);background:var(--purple-bg);white-space:nowrap;font-size:12.5px;padding:6px 12px}
+.btn-promote:hover{border-color:var(--purple);background:rgba(196,181,253,.22)}
+.detail-actions{display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end}
 .model-drawer{margin-bottom:18px;background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:16px 18px;box-shadow:var(--shadow);display:none}
 .model-drawer.open{display:block}
 .model-drawer-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px}
@@ -155,7 +158,7 @@ button{cursor:pointer}button:hover{border-color:var(--accent);background:var(--p
 </head>
 <body>
 <main>
-<header><div class="brand"><h1>小鱼记忆观察</h1><p id="status">正在读取记忆库…</p></div><div class="toolbar"><button id="modelToggle" type="button">整理模型：跟随当前</button><button id="refresh" type="button">刷新</button><label><input id="auto" type="checkbox"> 自动刷新</label></div></header>
+<header><div class="brand"><h1>小鱼记忆观察</h1><p id="status">正在读取记忆库…</p></div><div class="toolbar"><button id="scanArchives" type="button" style="display:none">扫描归档笔记</button><button id="modelToggle" type="button">整理模型：跟随当前</button><button id="refresh" type="button">刷新</button><label><input id="auto" type="checkbox"> 自动刷新</label></div></header>
 <section id="modelDrawer" class="model-drawer">
 <div class="model-drawer-head"><h2>后台日常整理模型设置</h2><span class="label">只影响后台日常整理，不影响小鱼主对话模型</span></div>
 <div class="toolbar"><select id="llmMode"><option value="follow">跟随当前模型（宿主默认）</option><option value="custom">自定义模型（OpenAI 兼容接口）</option></select></div>
@@ -169,7 +172,7 @@ button{cursor:pointer}button:hover{border-color:var(--accent);background:var(--p
 <section id="stats" class="stats"></section>
 <section id="categories" class="categories"></section>
 <section class="layout">
-<div class="panel"><div class="panel-head"><h2>记忆条目</h2><span id="count" class="label"></span></div><div class="filters"><input id="search" type="search" placeholder="搜索摘要、原话或来源"><select id="kind"><option value="">全部类型</option><option value="fact">事实</option><option value="preference">偏好</option><option value="relationship">关系</option><option value="emotion">情绪</option><option value="commitment">承诺</option><option value="event">事件</option></select><select id="retention"><option value="">全部活跃记忆</option><option value="daily">日常记忆</option><option value="promoted">已自动晋升</option><option value="durable">长期记忆</option><option value="deleted">已删除</option></select></div><div id="list" class="list"><div class="empty">正在读取…</div></div></div>
+<div class="panel"><div class="panel-head"><h2>记忆条目</h2><span id="count" class="label"></span></div><div class="filters"><input id="search" type="search" placeholder="搜索摘要、原话或来源"><select id="kind"><option value="">全部类型</option><option value="fact">事实</option><option value="preference">偏好</option><option value="relationship">关系</option><option value="emotion">情绪</option><option value="commitment">承诺</option><option value="event">事件</option></select><select id="retention"><option value="">全部活跃记忆</option><option value="candidate">待升长期</option><option value="daily">日常记忆</option><option value="promoted">已自动晋升</option><option value="durable">长期记忆</option><option value="deleted">已删除</option></select></div><div id="list" class="list"><div class="empty">正在读取…</div></div></div>
 <div><div class="panel"><div class="panel-head"><h2>来源与状态</h2></div><div id="detail" class="detail"><div class="empty">点选左侧记忆查看来源</div></div></div><div class="panel" style="margin-top:16px"><div class="panel-head"><h2>近期活动</h2></div><div id="events" class="events"><div class="empty">暂无活动</div></div></div></div>
 </section>
 </main>
@@ -180,8 +183,8 @@ const kindLabels={fact:'事实',preference:'偏好',relationship:'关系',emotio
 const subLabels={other:'其他',milestone:'纪念日','shared-experience':'共同经历',meal:'饮食',conversation:'对话',residence:'住处',schedule:'日程',work:'工作',mood:'心情',sleep:'作息',address:'称呼',plan:'计划',promise:'约定',reminder:'提醒',routine:'习惯',affection:'亲密',health:'健康',conflict:'冲突','response-format':'回答风格',taste:'口味'}
 const statusLabels={active:'生效中',open:'进行中',review:'待确认',superseded:'已取代',deleted:'已删除',faded:'已淡出',expired:'已到期',hidden:'已隐藏'}
 const speakerLabels={user:'用户',assistant:'助手',both:'双方',external:'外部'}
-const eventLabels={'auto-inject':'自动注入',recall:'主动召回',create:'新增记忆',consolidate:'定期整理',refresh:'刷新记忆',promote:'晋升长期','soft-delete':'软删除','recall-block':'阻断召回','export-exclude':'排除导出',purge:'清除条目',restore:'恢复记忆',correction:'人工纠正','candidate-review':'待确认候选','confirm-recall':'确认回忆','write-filtered':'过滤内部注入','write-suppressed':'跳过重复写入',supersede:'新记忆取代旧记忆','user-reviewed-cleanup':'人工清理','daily-human-summary-rewrite':'日常人话整理','durable-round2-audit-cleanup':'长期记忆校对'}
-const promoLabels={'user-requested-milestone':'纪念日晋升','user-reviewed-cleanup':'人工确认晋升','cross-session-or-cross-day-rehearsal':'跨会话重复晋升','later-durable-evidence':'后续长期证据'}
+const eventLabels={'auto-inject':'自动注入',recall:'主动召回',create:'新增记忆',consolidate:'定期整理',refresh:'刷新记忆',promote:'晋升长期','soft-delete':'软删除','recall-block':'阻断召回','export-exclude':'排除导出',purge:'清除条目',restore:'恢复记忆',correction:'人工纠正','candidate-review':'待升长期候选','candidate-dismissed':'忽略升长期候选','daily-note-reminder':'随手笔记提醒','archive-note-distill':'归档笔记提炼','confirm-recall':'确认回忆','write-filtered':'过滤内部注入','write-suppressed':'跳过重复写入',supersede:'新记忆取代旧记忆','user-reviewed-cleanup':'人工清理','daily-human-summary-rewrite':'日常人话整理','durable-round2-audit-cleanup':'长期记忆校对'}
+const promoLabels={'user-requested-milestone':'纪念日晋升','user-reviewed-cleanup':'人工确认晋升','user-console-promote':'面板一键升长期','archived-daily-note':'归档随手笔记提炼','cross-session-or-cross-day-rehearsal':'跨会话重复晋升','later-durable-evidence':'后续长期证据'}
 const kindText=v=>kindLabels[v]||v||'未分类'
 const subText=v=>subLabels[v]||v||'其他'
 const statusText=v=>statusLabels[v]||v||'生效中'
@@ -194,7 +197,7 @@ const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;
 const date=value=>value?new Date(value).toLocaleString():'—'
 function liveMemories(){return (state.data?.memories??[]).filter(m=>m.status!=='deleted')}
 function deletedMemories(){return (state.data?.memories??[]).filter(m=>m.status==='deleted')}
-function renderStats(stats){const cost=stats.usage?.estimatedCostCny;const live=liveMemories();const delCount=deletedMemories().length;const dailyLive=live.filter(m=>m.retentionClass==='daily').length;const items=[['活跃记忆',live.length],['日常记忆',dailyLive],['已删除',delCount],['会话 / 回合',(stats.sessions??0)+' / '+(stats.turns??0)],['自动注入命中',stats.autoInjectHitCount??0],['主动召回',stats.recallCount??0],['已自动晋升',stats.promotedMemories??0],['记忆总数',stats.memories??0],['估算费用',cost==null?'—':'¥'+Number(cost).toFixed(4)]];$('stats').innerHTML=items.map(([k,v])=>'<div class="stat"><span class="label">'+k+'</span><b>'+esc(v)+'</b></div>').join('')}
+function renderStats(stats){const cost=stats.usage?.estimatedCostCny;const live=liveMemories();const delCount=deletedMemories().length;const dailyLive=live.filter(m=>m.retentionClass==='daily').length;const candCount=live.filter(m=>m.durableCandidate&&m.retentionClass!=='durable').length;const items=[['活跃记忆',live.length],['日常记忆',dailyLive],['待升长期',candCount],['已删除',delCount],['会话 / 回合',(stats.sessions??0)+' / '+(stats.turns??0)],['自动注入命中',stats.autoInjectHitCount??0],['主动召回',stats.recallCount??0],['已晋升长期',stats.promotedMemories??0],['记忆总数',stats.memories??0],['估算费用',cost==null?'—':'¥'+Number(cost).toFixed(4)]];$('stats').innerHTML=items.map(([k,v])=>'<div class="stat"><span class="label">'+k+'</span><b>'+esc(v)+'</b></div>').join('')}
 function renderCategories(stats){
   const live=liveMemories(),del=deletedMemories()
   const durableLive=live.filter(m=>m.retentionClass!=='daily')
@@ -218,11 +221,11 @@ function renderCategories(stats){
     applyFilters()
   })
 }
-function retentionLabel(m){if(m.retentionClass==='durable'&&m.promotionReason==='user-requested-milestone')return '长期记忆 · 纪念';if(m.promotionState==='promoted')return '已自动晋升';if(m.retentionClass==='daily')return '日常记忆';return '长期记忆'}
+function retentionLabel(m){if(m.retentionClass==='durable'&&m.promotionReason==='user-requested-milestone')return '长期记忆 · 纪念';if(m.promotionState==='promoted')return '已晋升长期';if(m.durableCandidate&&m.retentionClass!=='durable')return '待升长期';if(m.retentionClass==='daily')return '日常记忆';return '长期记忆'}
 function visible(){
   const q=$('search').value.trim().toLowerCase(),kind=$('kind').value,retention=$('retention').value
   const pool=retention==='deleted'?deletedMemories():liveMemories()
-  return pool.filter(m=>(!kind||m.kind===kind)&&(!retention||retention==='deleted'||(retention==='promoted'?m.promotionState==='promoted':m.retentionClass===retention))&&(!q||[m.summary,m.evidence,m.id,m.sourceSessionId,m.promotionReason].some(v=>String(v??'').toLowerCase().includes(q))))
+  return pool.filter(m=>(!kind||m.kind===kind)&&(!retention||retention==='deleted'||(retention==='candidate'?(m.durableCandidate&&m.retentionClass!=='durable'):retention==='promoted'?m.promotionState==='promoted':m.retentionClass===retention))&&(!q||[m.summary,m.evidence,m.id,m.sourceSessionId,m.promotionReason].some(v=>String(v??'').toLowerCase().includes(q))))
 }
 function renderList(){
   const rows=visible(),isDel=$('retention').value==='deleted',totalPool=isDel?deletedMemories().length:liveMemories().length
@@ -242,10 +245,35 @@ function renderDetail(){
       ?context.map(t=>'<div class="quote">'+esc('['+contextLabel(t)+' · '+(t.speaker==='user'?'用户':'助手')+'] '+t.text)+'</div>').join('')
       :'<div class="empty">没有可用的来源对话片段；只显示这条记忆的原话。</div>')
   const isDel=m.status==='deleted'
+  const canPromote=!isDel&&m.retentionClass!=='durable'
+  const promoteBtn=canPromote?'<button id="memPromote" class="btn-promote" type="button">升为长期</button>':''
+  const dismissBtn=(!isDel&&m.durableCandidate&&m.retentionClass!=='durable')?'<button id="memDismiss" type="button">忽略候选</button>':''
   const actionBtn=isDel
     ?'<button id="memAction" class="btn-restore" type="button">恢复记忆</button>'
     :'<button id="memAction" class="btn-danger" type="button">软删除</button>'
-  $('detail').innerHTML='<div class="detail-head"><h3>'+esc(m.summary||m.evidence)+'</h3>'+actionBtn+'</div><dl><dt>类型</dt><dd>'+esc(kindText(m.kind))+'</dd><dt>子类</dt><dd>'+esc(subText(m.subcategory||'other'))+'</dd><dt>保留层</dt><dd>'+esc(retentionLabel(m))+'</dd><dt>状态</dt><dd>'+esc(statusText(m.status||'active'))+'</dd><dt>说话人</dt><dd>'+esc(speakerText(m.speaker||m.subject))+'</dd><dt>'+timeLabel+'</dt><dd>'+esc(date(m.occurredAt))+'</dd><dt>记录时间</dt><dd>'+esc(date(m.recordedAt))+'</dd><dt>最近回忆</dt><dd>'+esc(date(m.lastRecalledAt))+'</dd><dt>日常到期</dt><dd>'+esc(date(m.dailyExpiresAt))+'</dd><dt>晋升原因</dt><dd>'+esc(promoText(m.promotionReason))+'</dd><dt>鲜活度</dt><dd>'+esc(Number(m.decay??0).toFixed(3))+'</dd><dt>当前强度</dt><dd>'+esc(Number(m.strength??0).toFixed(3))+'</dd><dt>来源会话</dt><dd>'+esc(m.sourceSessionId||'—')+'</dd><dt>来源回合</dt><dd>'+esc((m.sourceTurnIds??[]).join(', ')||'—')+'</dd></dl><h4>记忆原话</h4><div class="quote">'+esc(m.evidence||'没有保存原话证据')+'</div>'+(sources.length?'<div class="quote">'+sources.map(t=>esc('['+speakerText(t.speaker)+'] '+(t.text||''))).join('\\n')+'</div>':'')+contextPanel
+  $('detail').innerHTML='<div class="detail-head"><h3>'+esc(m.summary||m.evidence)+'</h3><div class="detail-actions">'+promoteBtn+dismissBtn+actionBtn+'</div></div><dl><dt>类型</dt><dd>'+esc(kindText(m.kind))+'</dd><dt>子类</dt><dd>'+esc(subText(m.subcategory||'other'))+'</dd><dt>保留层</dt><dd>'+esc(retentionLabel(m))+'</dd><dt>状态</dt><dd>'+esc(statusText(m.status||'active'))+'</dd><dt>说话人</dt><dd>'+esc(speakerText(m.speaker||m.subject))+'</dd><dt>'+timeLabel+'</dt><dd>'+esc(date(m.occurredAt))+'</dd><dt>记录时间</dt><dd>'+esc(date(m.recordedAt))+'</dd><dt>最近回忆</dt><dd>'+esc(date(m.lastRecalledAt))+'</dd><dt>日常到期</dt><dd>'+esc(date(m.dailyExpiresAt))+'</dd><dt>晋升原因</dt><dd>'+esc(promoText(m.promotionReason))+'</dd><dt>鲜活度</dt><dd>'+esc(Number(m.decay??0).toFixed(3))+'</dd><dt>当前强度</dt><dd>'+esc(Number(m.strength??0).toFixed(3))+'</dd><dt>来源会话</dt><dd>'+esc(m.sourceSessionId||'—')+'</dd><dt>来源回合</dt><dd>'+esc((m.sourceTurnIds??[]).join(', ')||'—')+'</dd></dl><h4>记忆原话</h4><div class="quote">'+esc(m.evidence||'没有保存原话证据')+'</div>'+(sources.length?'<div class="quote">'+sources.map(t=>esc('['+speakerText(t.speaker)+'] '+(t.text||''))).join('\\n')+'</div>':'')+contextPanel
+  const pBtn=$('memPromote')
+  if(pBtn)pBtn.onclick=async()=>{
+    if(typeof confirm==='function'&&!confirm('确认将这条记忆升为「长期记忆」并允许自动召回？'))return
+    pBtn.disabled=true
+    try{
+      const resp=await fetch(base+'/action',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:'promote',memoryId:m.id,confirm:true})})
+      const out=await resp.json().catch(()=>({}))
+      if(!resp.ok)throw new Error(out.error||('HTTP '+resp.status))
+      await load()
+    }catch(err){alert('升长期失败：'+err.message)}finally{pBtn.disabled=false}
+  }
+  const dBtn=$('memDismiss')
+  if(dBtn)dBtn.onclick=async()=>{
+    if(typeof confirm==='function'&&!confirm('确认忽略这条升长期候选？'))return
+    dBtn.disabled=true
+    try{
+      const resp=await fetch(base+'/action',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:'dismiss-candidate',memoryId:m.id,confirm:true})})
+      const out=await resp.json().catch(()=>({}))
+      if(!resp.ok)throw new Error(out.error||('HTTP '+resp.status))
+      await load()
+    }catch(err){alert('忽略失败：'+err.message)}finally{dBtn.disabled=false}
+  }
   const btn=$('memAction')
   if(btn)btn.onclick=async()=>{
     const act=isDel?'restore':'soft-delete'
@@ -277,7 +305,17 @@ function applyFilters(){
   renderList()
   renderDetail()
 }
-async function load(){ $('refresh').disabled=true;try{const response=await fetch(base+'/data',{cache:'no-store'});if(!response.ok)throw new Error('HTTP '+response.status);state.data=await response.json();$('status').textContent='已连接 · '+date(state.data.generatedAt);renderStats(state.data.stats);syncLlmUi(state.data.llmConfig);applyFilters();renderEvents()}catch(error){$('status').textContent='读取失败';$('list').innerHTML='<div class="error">'+esc(error.message)+'</div>'}finally{$('refresh').disabled=false}}
+async function load(){ $('refresh').disabled=true;try{const response=await fetch(base+'/data',{cache:'no-store'});if(!response.ok)throw new Error('HTTP '+response.status);state.data=await response.json();const dn=state.data.dailyNotes;const dnTip=dn?.configured?(' · 随手笔记 '+(dn.activeChars||0)+' 字 / 归档 '+(dn.archivedCount||0)+' 篇'):'';$('status').textContent='已连接 · '+date(state.data.generatedAt)+dnTip;if($('scanArchives'))$('scanArchives').style.display=dn?.archiveDir?'inline-block':'none';renderStats(state.data.stats);syncLlmUi(state.data.llmConfig);applyFilters();renderEvents()}catch(error){$('status').textContent='读取失败';$('list').innerHTML='<div class="error">'+esc(error.message)+'</div>'}finally{$('refresh').disabled=false}}
+if($('scanArchives'))$('scanArchives').onclick=async()=>{
+  $('scanArchives').disabled=true
+  try{
+    const resp=await fetch(base+'/action',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:'scan-archives',confirm:true})})
+    const out=await resp.json().catch(()=>({}))
+    if(!resp.ok)throw new Error(out.error||('HTTP '+resp.status))
+    await load()
+    alert('归档扫描完成：扫描 '+(out.scanned||0)+' 篇，新增待升长期 '+(out.extracted||0)+' 条')
+  }catch(err){alert('扫描失败：'+err.message)}finally{$('scanArchives').disabled=false}
+}
 if($('modelToggle'))$('modelToggle').onclick=()=>$('modelDrawer').classList.toggle('open')
 if($('llmMode'))$('llmMode').onchange=()=>{$('customFields').style.display=$('llmMode').value==='custom'?'grid':'none'}
 if($('llmTest'))$('llmTest').onclick=async()=>{
@@ -362,10 +400,14 @@ function registerMemoryConsoleRoutes({ ctx, engine }) {
         return
       }
       const generatedAt = now()
+      if (typeof engine.refreshDailyNotesCache === 'function') {
+        await engine.refreshDailyNotesCache().catch(() => {})
+      }
       const payload = {
         generatedAt,
         stats: await engine.stats(),
         llmConfig: typeof engine.getLlmConfigPublic === 'function' ? engine.getLlmConfigPublic() : null,
+        dailyNotes: typeof engine.getDailyNotesStatus === 'function' ? engine.getDailyNotesStatus() : null,
         memories: engine.list(true).map((memory) => ({
           ...memory,
           context: engine.contextForMemory(memory),
@@ -393,9 +435,26 @@ function registerMemoryConsoleRoutes({ ctx, engine }) {
           sendConsoleJson(res, 400, { error: 'confirmation-required' })
           return
         }
+        if (body.action === 'scan-archives') {
+          const result = typeof engine.scanArchivedDailyNotes === 'function'
+            ? await engine.scanArchivedDailyNotes({ force: Boolean(body.force) })
+            : { scanned: 0, extracted: 0 }
+          sendConsoleJson(res, 200, { ok: true, ...result })
+          return
+        }
         const memoryId = String(body.memoryId || '').trim()
         if (!memoryId) {
           sendConsoleJson(res, 400, { error: 'memory-id-required' })
+          return
+        }
+        if (body.action === 'promote') {
+          const memory = await engine.promoteMemory(memoryId, 'user-console-promote')
+          sendConsoleJson(res, 200, { ok: true, memory })
+          return
+        }
+        if (body.action === 'dismiss-candidate') {
+          const memory = await engine.dismissCandidate(memoryId)
+          sendConsoleJson(res, 200, { ok: true, memory })
           return
         }
         if (body.action === 'soft-delete') {

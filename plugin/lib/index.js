@@ -1,4 +1,4 @@
-import { appendFile, mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { createHash, randomUUID } from 'node:crypto'
@@ -731,6 +731,14 @@ class MemoryEngine {
     this.llmDailyOnly = Boolean(options.llmDailyOnly)
     this.autoSessionHandoff = Boolean(options.autoSessionHandoff)
     this.enablePinnedCore = Boolean(options.enablePinnedCore)
+    this.dailyNotePath = options.dailyNotePath ? resolve(options.dailyNotePath) : ''
+    this.dailyNotesArchiveDir = options.dailyNotesArchiveDir ? resolve(options.dailyNotesArchiveDir) : ''
+    this.dailyNoteReminderMinTurns = Math.max(1, Number(options.dailyNoteReminderMinTurns ?? 6))
+    this.dailyNoteReminderCooldownMs = Math.max(0, Number(options.dailyNoteReminderCooldownMs ?? 2 * 3600 * 1000))
+    this.dailyNoteMaxInjectChars = Math.max(200, Number(options.dailyNoteMaxInjectChars ?? 900))
+    this.dailyNotesState = { lastReminderAt: null, processedArchives: {} }
+    this.dailyNotesCache = { activeText: '', activeMtimeMs: 0, archiveText: '', archiveFile: '', archiveCount: 0 }
+    this.archiveScanInFlight = null
     this.modelCost = {
       inputPerMillion: Number(options.modelCost?.inputPerMillion || 0),
       outputPerMillion: Number(options.modelCost?.outputPerMillion || 0),
@@ -799,6 +807,19 @@ class MemoryEngine {
           baseUrl: String(savedLlm.baseUrl || '').trim(),
           apiKey: String(savedLlm.apiKey || '').trim(),
           model: String(savedLlm.model || '').trim(),
+        }
+      }
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error
+    }
+    try {
+      const savedNotesState = JSON.parse(await readFile(join(this.root, 'daily-notes-state.json'), 'utf8'))
+      if (savedNotesState && typeof savedNotesState === 'object') {
+        this.dailyNotesState = {
+          lastReminderAt: savedNotesState.lastReminderAt || null,
+          processedArchives: savedNotesState.processedArchives && typeof savedNotesState.processedArchives === 'object'
+            ? savedNotesState.processedArchives
+            : {},
         }
       }
     } catch (error) {
@@ -1527,6 +1548,9 @@ class MemoryEngine {
       skip: OPEN_MEAL_QUERY.test(direct) || (shortContinuation(direct) && !reference),
     })
     const hitIds = new Set(hits.map(({ memory }) => memory.id))
+    if (this.dailyNotePath || this.dailyNotesArchiveDir) {
+      await this.refreshDailyNotesCache()
+    }
     const parentContext = this.parentWindowContext(reference)
     const handoffContext = !parentContext && this.autoSessionHandoff
       ? this.sessionHandoffContext(sessionId, hitIds)
@@ -1560,7 +1584,7 @@ class MemoryEngine {
         }).join('\n'),
       )
     }
-    const maxBudget = (parentContext || handoffContext) ? 1800 : 800
+    const maxBudget = (parentContext || handoffContext) ? 2200 : 800
     const context = lines.join('\n').slice(0, maxBudget)
     const recallEvent = this.events.at(-1)
     const autoEvent = {
@@ -1732,26 +1756,404 @@ class MemoryEngine {
       }
     }
 
-    const dailyCutoff = Date.now() - 48 * 3600 * 1000
-    const recentDaily = [...this.memories.values()]
-      .filter((memory) => (
-        memory.retentionClass === 'daily'
-        && memory.status === 'active'
-        && memory.visibility === 'recallable'
-        && !excludeMemoryIds.has(memory.id)
-        && Date.parse(memory.occurredAt || memory.recordedAt || '') >= dailyCutoff
-      ))
-      .sort((left, right) => String(right.occurredAt || right.recordedAt || '').localeCompare(String(left.occurredAt || left.recordedAt || '')))
-      .slice(0, 5)
-      .reverse()
-    if (recentDaily.length) {
-      sections.push(
-        '【近期日常摘要】',
-        ...recentDaily.map((memory) => `- ${String(memory.summary || '').replace(/\s+/gu, ' ').slice(0, 160)}`),
-      )
+    const dailyNoteBlock = this.dailyNoteHandoffBlock()
+    if (dailyNoteBlock) {
+      sections.push(dailyNoteBlock)
+    } else {
+      const dailyCutoff = Date.now() - 48 * 3600 * 1000
+      const recentDaily = [...this.memories.values()]
+        .filter((memory) => (
+          memory.retentionClass === 'daily'
+          && memory.status === 'active'
+          && memory.visibility === 'recallable'
+          && !excludeMemoryIds.has(memory.id)
+          && Date.parse(memory.occurredAt || memory.recordedAt || '') >= dailyCutoff
+        ))
+        .sort((left, right) => String(right.occurredAt || right.recordedAt || '').localeCompare(String(left.occurredAt || left.recordedAt || '')))
+        .slice(0, 5)
+        .reverse()
+      if (recentDaily.length) {
+        sections.push(
+          '【近期日常摘要】',
+          ...recentDaily.map((memory) => `- ${String(memory.summary || '').replace(/\s+/gu, ' ').slice(0, 160)}`),
+        )
+      }
     }
 
-    return sections.join('\n').slice(0, 1600)
+    return sections.join('\n').slice(0, 2000)
+  }
+
+  todayDateKey(at = now()) {
+    try {
+      return new Intl.DateTimeFormat('en-CA', {
+        timeZone: this.timezone || 'Asia/Shanghai',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      }).format(new Date(at))
+    } catch {
+      return String(at).slice(0, 10)
+    }
+  }
+
+  formatLocalHHMM(ms) {
+    if (!ms || !Number.isFinite(ms)) return '今天还没写'
+    try {
+      const parts = new Intl.DateTimeFormat('en-CA', {
+        timeZone: this.timezone || 'Asia/Shanghai',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      }).formatToParts(new Date(ms))
+      const get = (type) => parts.find((p) => p.type === type)?.value || ''
+      return `${get('hour')}:${get('minute')}`
+    } catch {
+      return new Date(ms).toISOString().slice(11, 16)
+    }
+  }
+
+  extractDailyNoteBody(rawText) {
+    const text = String(rawText || '').replace(/\r\n/g, '\n').trim()
+    if (!text) return { dateHeading: '', body: '' }
+    const markerIndex = text.lastIndexOf('# 今天好玩的事\n')
+    const section = markerIndex >= 0 ? text.slice(markerIndex + '# 今天好玩的事\n'.length).trim() : text
+    const dateMatches = [...section.matchAll(/^##\s+(\d{4}-\d{2}-\d{2})\s*$/gmu)]
+    const dateHeading = dateMatches.length ? dateMatches.at(-1)[1] : ''
+    const body = section
+      .replace(/^#\s+.*$/gmu, '')
+      .replace(/^##\s+\d{4}-\d{2}-\d{2}\s*$/gmu, '')
+      .trim()
+    return { dateHeading, body, section }
+  }
+
+  async refreshDailyNotesCache() {
+    let activeText = ''
+    let activeMtimeMs = 0
+    if (this.dailyNotePath) {
+      try {
+        const [content, info] = await Promise.all([
+          readFile(this.dailyNotePath, 'utf8'),
+          stat(this.dailyNotePath),
+        ])
+        activeText = content
+        activeMtimeMs = info.mtimeMs
+      } catch (error) {
+        if (error?.code !== 'ENOENT') throw error
+      }
+    }
+    let archiveText = ''
+    let archiveFile = ''
+    let archiveCount = 0
+    if (this.dailyNotesArchiveDir) {
+      try {
+        const entries = (await readdir(this.dailyNotesArchiveDir))
+          .filter((file) => /^\d{4}-\d{2}-\d{2}\.md$/u.test(file))
+          .sort()
+          .reverse()
+        archiveCount = entries.length
+        if (entries.length) {
+          archiveFile = entries[0]
+          archiveText = await readFile(join(this.dailyNotesArchiveDir, archiveFile), 'utf8')
+        }
+      } catch (error) {
+        if (error?.code !== 'ENOENT') throw error
+      }
+    }
+    this.dailyNotesCache = { activeText, activeMtimeMs, archiveText, archiveFile, archiveCount }
+    return this.dailyNotesCache
+  }
+
+  dailyNoteHandoffBlock() {
+    if (!this.dailyNotePath && !this.dailyNotesArchiveDir) return ''
+    const { activeText, archiveText, archiveFile } = this.dailyNotesCache
+    const activeParsed = this.extractDailyNoteBody(activeText)
+    const trimTail = (content, maxChars) => {
+      const cleaned = String(content || '').trim()
+      if (cleaned.length <= maxChars) return cleaned
+      const paragraphs = cleaned.split(/\n{2,}/u).map((p) => p.trim()).filter(Boolean)
+      const kept = []
+      let total = 0
+      for (let i = paragraphs.length - 1; i >= 0; i -= 1) {
+        const para = paragraphs[i]
+        if (total + para.length + 2 > maxChars && kept.length > 0) break
+        kept.unshift(para)
+        total += para.length + 2
+      }
+      return kept.join('\n').slice(-maxChars)
+    }
+    if (activeParsed.body.length >= 20) {
+      const header = activeParsed.dateHeading ? `（${activeParsed.dateHeading}）` : ''
+      return `【今日随手笔记${header}】\n以下是你自己写的每日随手笔记最新片段，用于新对话无缝衔接：\n${trimTail(activeParsed.section || activeParsed.body, this.dailyNoteMaxInjectChars)}`
+    }
+    if (archiveText && archiveFile) {
+      const archiveParsed = this.extractDailyNoteBody(archiveText)
+      if (archiveParsed.body.length >= 20) {
+        return `【昨日随手笔记摘录（${archiveFile.replace(/\.md$/u, '')}）】\n以下是你最近归档的随手笔记末尾片段，用于新对话衔接：\n${trimTail(archiveParsed.section || archiveParsed.body, Math.min(560, this.dailyNoteMaxInjectChars))}`
+      }
+    }
+    return ''
+  }
+
+  async saveDailyNotesState() {
+    await this.writeJson('daily-notes-state.json', this.dailyNotesState)
+  }
+
+  async dailyNoteWakeupReminder(sessionId, { at = now() } = {}) {
+    if (!this.dailyNotePath) return ''
+    const atMs = Date.parse(at)
+    const lastRemMs = this.dailyNotesState.lastReminderAt ? Date.parse(this.dailyNotesState.lastReminderAt) : 0
+    if (lastRemMs && Number.isFinite(atMs) && (atMs - lastRemMs) < this.dailyNoteReminderCooldownMs) {
+      return ''
+    }
+    await this.refreshDailyNotesCache()
+    const { activeText, activeMtimeMs } = this.dailyNotesCache
+    const parsed = this.extractDailyNoteBody(activeText)
+    const today = this.todayDateKey(at)
+
+    let reminder = ''
+    let reason = ''
+    let newTurnsCount = 0
+
+    if (parsed.dateHeading && parsed.dateHeading < today && parsed.body.length >= 60 && this.dailyNotesArchiveDir) {
+      const archiveTarget = join(this.dailyNotesArchiveDir, `${parsed.dateHeading}.md`)
+      let archiveExists = false
+      try {
+        await stat(archiveTarget)
+        archiveExists = true
+      } catch {
+        archiveExists = false
+      }
+      if (!archiveExists) {
+        reason = 'archive-previous-day'
+        reminder = `【随手笔记提醒】《今天好玩的事》（${this.dailyNotePath}）里还是 ${parsed.dateHeading} 的内容，还没归档到 ${archiveTarget}。这会儿闲着可以顺手归档并把本文件清空留个「## ${today}」开新页；悄悄弄完就行，不用专门发消息汇报。`
+      }
+    }
+
+    if (!reminder) {
+      const newTurns = this.turns.filter((turn) => {
+        if (this.purgedTurnIds.has(turn.id)) return false
+        if (turn.sourceKey?.startsWith('tool:')) return false
+        if (turn.speaker !== 'user' && turn.sourceKind !== 'qq-outbound-message') return false
+        if (isRuntimeInjection(turn.text, turn.speaker)) return false
+        const ts = Date.parse(turn.occurredAt || turn.recordedAt || '')
+        return Number.isFinite(ts) && ts > activeMtimeMs
+      })
+      newTurnsCount = newTurns.length
+      if (newTurnsCount >= this.dailyNoteReminderMinTurns) {
+        reason = 'append-new-turns'
+        const updatedSameDay = activeMtimeMs > 0 && this.todayDateKey(new Date(activeMtimeMs).toISOString()) === today
+        const lastLabel = updatedSameDay ? this.formatLocalHHMM(activeMtimeMs) : '今天还没更新'
+        reminder = `【随手笔记提醒】《今天好玩的事》（${this.dailyNotePath}）上次更新是 ${lastLabel}，之后跟爸爸又聊了 ${newTurnsCount} 句。这会儿闲着可以顺手把刚才好玩的事或想记住的小细节补两句进去；悄悄写完就行，不用专门发消息汇报。`
+      }
+    }
+
+    if (!reminder) return ''
+    this.dailyNotesState.lastReminderAt = at
+    await this.saveDailyNotesState()
+    const event = { at, type: 'daily-note-reminder', sessionId, reason, newTurnsCount }
+    this.events.push(event)
+    await this.append('events.jsonl', event)
+    return reminder
+  }
+
+  async scanArchivedDailyNotes({ force = false } = {}) {
+    if (!this.dailyNotesArchiveDir || !this.llm) return { scanned: 0, extracted: 0, reason: 'not-configured' }
+    if (this.archiveScanInFlight) return this.archiveScanInFlight
+    const run = (async () => {
+      let entries = []
+      try {
+        entries = (await readdir(this.dailyNotesArchiveDir))
+          .filter((file) => /^\d{4}-\d{2}-\d{2}\.md$/u.test(file))
+          .sort()
+          .reverse()
+          .slice(0, 3)
+      } catch (error) {
+        if (error?.code === 'ENOENT') return { scanned: 0, extracted: 0, reason: 'no-dir' }
+        throw error
+      }
+      let scanned = 0
+      let totalExtracted = 0
+      for (const file of entries) {
+        const fullPath = join(this.dailyNotesArchiveDir, file)
+        const rawText = await readFile(fullPath, 'utf8')
+        const hash = sha256(rawText)
+        const prev = this.dailyNotesState.processedArchives[file]
+        if (!force && prev?.sha256 === hash) continue
+        const parsed = this.extractDailyNoteBody(rawText)
+        if (parsed.body.length < 30) {
+          this.dailyNotesState.processedArchives[file] = { sha256: hash, processedAt: now(), extracted: 0 }
+          continue
+        }
+        scanned += 1
+        const noteDate = file.replace(/\.md$/u, '')
+        const messages = [
+          {
+            role: 'system',
+            content: [
+              '你是陪伴型 AI（沈知鱼/鱼鱼）的长期记忆筛选员。',
+              '任务：阅读下面这一天的归档随手笔记，挑出 0 到 3 条真正值得晋升为「长期记忆」的稳定事实、长期偏好、重要关系/纪念日或明确计划/约定。',
+              '要求：',
+              '1. 严禁挑选一次性吃喝流水账、临时调试过程、纯玩笑或寒暄；没有值得长期保留的内容就输出 {"candidates":[]}。',
+              '2. 每条必须给出 quote（必须是笔记正文里真实出现过的连续片段，不得编造）、summary（一句清晰自然的人话长期摘要）、factKey（稳定对象.方面）、reason（简短说明为什么值得升为长期记忆）。',
+              '输出严格 JSON：{"candidates":[{"kind":"fact|preference|relationship|emotion|commitment|event","subcategory":"可选子类","summary":"长期记忆摘要","quote":"笔记原句片段","factKey":"稳定对象.方面","importance":0.6到0.95,"reason":"晋升理由"}]}。',
+            ].join('\n'),
+          },
+          { role: 'user', content: `日期：${noteDate}\n\n${(parsed.section || parsed.body).slice(0, 4000)}` },
+        ]
+        let response
+        try {
+          response = await this.llm.chatJson(messages, { temperature: 0, maxTokens: 1200 })
+        } catch (error) {
+          await this.append('metrics.jsonl', {
+            at: now(),
+            kind: 'model-call-error',
+            purpose: 'archive-note-distill',
+            file,
+            error: String(error?.message || error).slice(0, 240),
+          })
+          continue
+        }
+        const normalizedNote = normalize(rawText)
+        let extracted = 0
+        for (const raw of (Array.isArray(response.value?.candidates) ? response.value.candidates : []).slice(0, 3)) {
+          const summary = String(raw.summary || '').trim().slice(0, 240)
+          const quote = String(raw.quote || '').trim().slice(0, 400)
+          const factKey = String(raw.factKey || raw.claimKey || '').trim().slice(0, 120)
+          if (!summary || !quote || !factKey) continue
+          if (!rawText.includes(quote) && !normalizedNote.includes(normalize(quote))) continue
+          const dup = [...this.memories.values()].some((m) => (
+            m.status !== 'deleted'
+            && (normalize(m.summary) === normalize(summary)
+              || (m.sourceFile === file && m.factKey === factKey))
+          ))
+          if (dup) continue
+          const kind = ['fact', 'preference', 'relationship', 'emotion', 'commitment', 'event'].includes(raw.kind) ? raw.kind : 'fact'
+          const rawSub = typeof raw.subcategory === 'string' ? raw.subcategory.trim().slice(0, 40) : ''
+          const occurredAt = `${noteDate}T12:00:00.000Z`
+          const candidate = {
+            id: `memory_${randomUUID().replaceAll('-', '')}`,
+            kind,
+            subcategory: rawSub || subcategoryFor(kind, summary),
+            recordType: recordType(kind),
+            subjectType: subjectType(kind),
+            subject: 'user',
+            speaker: 'both',
+            summary,
+            evidence: quote,
+            sourceTurnIds: [],
+            sourceSessionId: `daily-note:${noteDate}`,
+            sourceKind: 'daily-note-archive',
+            sourceFile: file,
+            sandboxOwned: true,
+            occurredAt,
+            recordedAt: now(),
+            lastSeenAt: occurredAt,
+            lastSupportedAt: now(),
+            lastReinforcedAt: null,
+            lastRecalledAt: null,
+            importance: clamp(raw.importance, 0.55, 0.95),
+            strength: clamp(raw.importance, 0.55, 0.95),
+            retentionClass: 'daily',
+            dailyExpiresAt: dailyExpiresAt(occurredAt),
+            durableCandidate: true,
+            promotionScore: 0.75,
+            promotionState: 'candidate',
+            promotionReason: String(raw.reason || 'archived-daily-note').slice(0, 120),
+            supportSessionIds: [`daily-note:${noteDate}`],
+            supportDates: [noteDate],
+            recallCount: 0,
+            confirmedRecallCount: 0,
+            reinforcementCount: 0,
+            freshness: 1,
+            status: 'active',
+            factKey,
+            claimKey: factKey,
+            claimType: claimTypeFor(quote, kind, 'user'),
+            authority: 'user',
+            polarity: 'affirmed',
+            modality: 'assertion',
+            epistemicStatus: 'candidate',
+            visibility: 'evidence-only',
+            deletionState: 'live',
+            evidenceRefs: [],
+            source: `daily-note:${file}`,
+            writePolicy: 'daily-note-archive-distill',
+            writeMode: 'auto',
+            writePriority: 'normal',
+          }
+          await this.saveMemory(candidate, 'candidate-review', { sourceFile: file })
+          extracted += 1
+          totalExtracted += 1
+        }
+        this.dailyNotesState.processedArchives[file] = { sha256: hash, processedAt: now(), extracted }
+        const event = { at: now(), type: 'archive-note-distill', file, extracted }
+        this.events.push(event)
+        await this.append('events.jsonl', event)
+      }
+      await this.saveDailyNotesState()
+      return { scanned, extracted: totalExtracted }
+    })()
+    this.archiveScanInFlight = run
+    try {
+      return await run
+    } finally {
+      this.archiveScanInFlight = null
+    }
+  }
+
+  async promoteMemory(memoryId, reason = 'user-console-promote') {
+    const memory = this.memories.get(memoryId)
+    if (!memory) throw new Error('memory-not-found')
+    if (memory.status === 'deleted') throw new Error('cannot-promote-deleted-memory')
+    const at = now()
+    memory.retentionClass = 'durable'
+    memory.dailyExpiresAt = null
+    memory.durableCandidate = false
+    memory.promotionState = 'promoted'
+    memory.promotionReason = reason
+    memory.promotedAt = at
+    memory.status = memory.kind === 'commitment' ? 'open' : 'active'
+    memory.visibility = 'recallable'
+    memory.epistemicStatus = 'supported'
+    memory.deletionState = 'live'
+    memory.importance = clamp(Math.max(Number(memory.importance || 0.7), 0.78), 0.5, 1)
+    memory.strength = clamp(Math.max(Number(memory.strength || 0.7), 0.8), 0.5, 1)
+    memory.lastReinforcedAt = at
+    memory.freshness = 1
+    await this.saveMemory(memory, 'promote', { reason })
+    return memory
+  }
+
+  async dismissCandidate(memoryId) {
+    const memory = this.memories.get(memoryId)
+    if (!memory) throw new Error('memory-not-found')
+    memory.durableCandidate = false
+    memory.promotionState = 'dismissed'
+    if (memory.sourceKind === 'daily-note-archive') {
+      memory.status = 'deleted'
+      memory.deletionState = 'soft-deleted'
+      memory.visibility = 'hidden'
+    }
+    await this.saveMemory(memory, 'candidate-dismissed')
+    return memory
+  }
+
+  getDailyNotesStatus() {
+    const activeParsed = this.extractDailyNoteBody(this.dailyNotesCache.activeText)
+    const pendingCandidates = [...this.memories.values()].filter((m) => (
+      m.status !== 'deleted' && m.durableCandidate === true && m.retentionClass !== 'durable'
+    )).length
+    return {
+      configured: Boolean(this.dailyNotePath || this.dailyNotesArchiveDir),
+      activePath: this.dailyNotePath || null,
+      archiveDir: this.dailyNotesArchiveDir || null,
+      activeDate: activeParsed.dateHeading || null,
+      activeChars: activeParsed.body.length,
+      activeUpdatedAt: this.dailyNotesCache.activeMtimeMs ? new Date(this.dailyNotesCache.activeMtimeMs).toISOString() : null,
+      archivedCount: this.dailyNotesCache.archiveCount,
+      lastReminderAt: this.dailyNotesState.lastReminderAt || null,
+      pendingCandidates,
+    }
   }
 
   async consolidate() {
@@ -1834,7 +2236,8 @@ class MemoryEngine {
           '1. summary 要写成有头有尾的一句人话，写清时间段、对方做了或说了什么、鱼鱼怎么回应、结果怎样（例：「11-29 凌晨爸爸要给鱼鱼加饱食度设定，鱼鱼说想试试真饿是什么样，爸爸说那包心疼的。」）。不要把单句裸原话直接原封不动抄进 summary。',
           '2. 严禁记录寒暄、语气词、无上下文的碎句、纯开玩笑/嘴炮、修 Bug 或工具调试过程；绝不把玩笑标成 commitment。没有值得记的内容就输出 {"memories":[]}。',
           '3. 每条必须给出 sourceTurnIds（可包含同一段对话里相关的多条回合 ID），并且 evidence 必须是其中某条原话的连续子串（原话只留在 evidence 字段作底证）。',
-          '输出严格 JSON：{"memories":[{"kind":"fact|preference|relationship|emotion|commitment|event","subcategory":"可选子类","speaker":"user|assistant|both","summary":"一句人话日常摘要","evidence":"原话连续片段","sourceTurnIds":["turn_id"],"factKey":"稳定对象.方面","importance":0到1}]}。',
+          '4. 仅当某条属于稳定长期事实、明确偏好、重要关系或认真约定时，才可加 "durableCandidate": true（每批最多标 1～2 条，不确定就标 false）。',
+          '输出严格 JSON：{"memories":[{"kind":"fact|preference|relationship|emotion|commitment|event","subcategory":"可选子类","speaker":"user|assistant|both","summary":"一句人话日常摘要","evidence":"原话连续片段","sourceTurnIds":["turn_id"],"factKey":"稳定对象.方面","importance":0到1,"durableCandidate":false}]}。',
         ].join('\n'),
       },
       { role: 'user', content: transcript },
@@ -1863,6 +2266,7 @@ class MemoryEngine {
     let extracted = 0
     let rejected = 0
     let suppressed = 0
+    let candidateFlagged = 0
     for (const raw of Array.isArray(response.value?.memories) ? response.value.memories : []) {
       const sourceIds = Array.isArray(raw.sourceTurnIds) ? raw.sourceTurnIds.map(String) : []
       const sources = sourceIds.map((sourceId) => sourceById.get(sourceId)).filter(Boolean)
@@ -1934,8 +2338,9 @@ class MemoryEngine {
         strength: clamp(raw.importance, 0.2, 1),
         retentionClass: 'daily',
         dailyExpiresAt: dailyExpiresAt(occurredAt),
-        promotionScore: 0.25,
-        promotionState: 'watching',
+        durableCandidate: Boolean(raw.durableCandidate === true && candidateFlagged < 2),
+        promotionScore: raw.durableCandidate === true && candidateFlagged < 2 ? 0.65 : 0.25,
+        promotionState: raw.durableCandidate === true && candidateFlagged < 2 ? 'candidate' : 'watching',
         supportSessionIds: [sessionId],
         supportDates: [dayKey(occurredAt)],
         recallCount: 0,
@@ -1959,6 +2364,7 @@ class MemoryEngine {
         writePriority: 'normal',
       }
       if (candidate.visibility === 'evidence-only') candidate.status = 'review'
+      if (candidate.durableCandidate) candidateFlagged += 1
       const saved = await this.remember(candidate)
       if (saved) extracted++
       else suppressed++
@@ -2683,6 +3089,7 @@ async function apply(ctx, config = {}) {
     const parentSessionId = session?.header?.parentSession || null
     await pendingQqWrites.get(session)
     const userMessages = messages.filter((item) => item?.source?.kind === 'user')
+    const isWakeupTurn = userMessages.some((item) => /【当前唤醒】/u.test(messageText(item)))
     const queryParts = []
     for (const item of userMessages) {
       const text = messageText(item)
@@ -2712,9 +3119,13 @@ async function apply(ctx, config = {}) {
         && !isRuntimeInjection(turn.text, turn.speaker))
       .at(-1)
     const query = latestSessionUserTurn?.text || queryParts.at(-1) || ''
+    const baseContext = query ? await engine.context(sessionId, query) : ''
+    const wakeupReminder = isWakeupTurn && engine.dailyNotePath
+      ? await engine.dailyNoteWakeupReminder(sessionId)
+      : ''
     latestQuery.set(sessionId, {
       query,
-      context: query ? await engine.context(sessionId, query) : '',
+      context: [baseContext, wakeupReminder].filter(Boolean).join('\n\n'),
     })
     return next()
   })
@@ -2743,6 +3154,9 @@ async function apply(ctx, config = {}) {
     await engine.consolidate()
     if (engine.llm && engine.pendingConsolidationTurns(sessionId).length >= engine.llmEveryTurns) {
       await engine.consolidateSession(sessionId)
+    }
+    if (engine.llm && engine.dailyNotesArchiveDir) {
+      await engine.scanArchivedDailyNotes().catch(() => {})
     }
   })
 
