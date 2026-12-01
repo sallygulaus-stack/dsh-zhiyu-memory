@@ -13,6 +13,15 @@
       },
       "versions": [
         {
+          "version": "0.1.29",
+          "publishTimestamp": 1796104441,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/sallygulaus-stack/dsh-zhiyu-memory",
+            "commit": "7d8b6df526a747404e37cc623653175cfb9a1953"
+          }
+        },
+        {
           "version": "0.1.28",
           "publishTimestamp": 1796099243,
           "source": {
