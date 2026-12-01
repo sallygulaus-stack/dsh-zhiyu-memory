@@ -1,4 +1,4 @@
-import { appendFile, mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { createHash, randomUUID } from 'node:crypto'
@@ -733,12 +733,18 @@ class MemoryEngine {
     this.enablePinnedCore = Boolean(options.enablePinnedCore)
     this.dailyNotePath = options.dailyNotePath ? resolve(options.dailyNotePath) : ''
     this.dailyNotesArchiveDir = options.dailyNotesArchiveDir ? resolve(options.dailyNotesArchiveDir) : ''
+    const rawConsolidationMode = String(options.sessionConsolidation ?? '').trim().toLowerCase()
+    this.sessionConsolidation = ['off', 'fallback', 'on'].includes(rawConsolidationMode)
+      ? rawConsolidationMode
+      : (this.dailyNotePath ? 'fallback' : 'on')
+    this.dailyNoteAutoArchive = options.dailyNoteAutoArchive !== false
     this.dailyNoteReminderMinTurns = Math.max(1, Number(options.dailyNoteReminderMinTurns ?? 6))
     this.dailyNoteReminderCooldownMs = Math.max(0, Number(options.dailyNoteReminderCooldownMs ?? 2 * 3600 * 1000))
     this.dailyNoteMaxInjectChars = Math.max(200, Number(options.dailyNoteMaxInjectChars ?? 900))
     this.dailyNotesState = { lastReminderAt: null, processedArchives: {} }
     this.dailyNotesCache = { activeText: '', activeMtimeMs: 0, archiveText: '', archiveFile: '', archiveCount: 0 }
     this.archiveScanInFlight = null
+    this.autoArchiveInFlight = null
     this.modelCost = {
       inputPerMillion: Number(options.modelCost?.inputPerMillion || 0),
       outputPerMillion: Number(options.modelCost?.outputPerMillion || 0),
@@ -1100,8 +1106,13 @@ class MemoryEngine {
     }
     this.turns.push(turn)
     if (writeMode === 'context-only') return { stored: true, candidate: null, turn }
-    if (writeMode === 'auto' && this.llm && this.llmDailyOnly) {
-      return { stored: true, candidate: null, turn }
+    if (writeMode === 'auto') {
+      if (this.llm && this.llmDailyOnly) {
+        return { stored: true, candidate: null, turn }
+      }
+      if (!(await this.shouldRunSessionConsolidation())) {
+        return { stored: true, candidate: null, turn }
+      }
     }
     const kind = ['fact', 'preference', 'relationship', 'emotion', 'commitment', 'event'].includes(forcedKind)
       ? forcedKind
@@ -1826,7 +1837,265 @@ class MemoryEngine {
     return { dateHeading, body, section }
   }
 
-  async refreshDailyNotesCache() {
+  async shouldRunSessionConsolidation({ nowMs = Date.now() } = {}) {
+    if (this.sessionConsolidation === 'off') return false
+    if (this.sessionConsolidation === 'on') return true
+    // fallback: 仅在未配置 dailyNotePath，或随手本不存在 / 超过 24 小时未修改时才启用
+    if (!this.dailyNotePath) return true
+    try {
+      const info = await stat(this.dailyNotePath)
+      const ageMs = nowMs - Number(info.mtimeMs || 0)
+      return !Number.isFinite(ageMs) || ageMs > 24 * 3600 * 1000
+    } catch (error) {
+      if (error?.code === 'ENOENT') return true
+      return true
+    }
+  }
+
+  parseDailyNoteSections(rawText) {
+    const normalized = String(rawText || '').replace(/\r\n/g, '\n')
+    const matches = [...normalized.matchAll(/^##\s+(\d{4}-\d{2}-\d{2})\s*$/gmu)]
+    if (!matches.length) return { sections: [] }
+    const sections = matches.map((match, idx) => {
+      const start = match.index
+      const end = idx + 1 < matches.length ? matches[idx + 1].index : normalized.length
+      const rawSegment = normalized.slice(start, end).trimEnd()
+      const body = rawSegment.replace(/^##\s+\d{4}-\d{2}-\d{2}\s*$/mu, '').trim()
+      return {
+        date: match[1],
+        rawSegment,
+        body,
+      }
+    })
+    return { sections }
+  }
+
+  async atomicWriteText(targetPath, content) {
+    await mkdir(dirname(targetPath), { recursive: true })
+    const temp = `${targetPath}.${process.pid}.${randomUUID()}.tmp`
+    await writeFile(temp, content, 'utf8')
+    await rename(temp, targetPath)
+  }
+
+  async backupDailyNoteSnapshot(rawText, at = now()) {
+    const backupDir = join(this.root, 'daily-note-backups')
+    await mkdir(backupDir, { recursive: true })
+    const safeStamp = String(at).replace(/[:.]/g, '-')
+    const filename = `daily-note-${safeStamp}-${randomUUID().slice(0, 8)}.md`
+    const targetPath = join(backupDir, filename)
+    await this.atomicWriteText(targetPath, rawText)
+    try {
+      const entries = (await readdir(backupDir))
+        .filter((file) => /^daily-note-.*\.md$/u.test(file))
+        .sort()
+      if (entries.length > 7) {
+        const obsolete = entries.slice(0, entries.length - 7)
+        for (const file of obsolete) {
+          await unlink(join(backupDir, file)).catch(() => {})
+        }
+      }
+    } catch {
+      // 忽略清理异常，不影响主归档流程
+    }
+    return filename
+  }
+
+  async autoArchiveDailyNoteIfNeeded({ at = now(), dryRun = false } = {}) {
+    const today = this.todayDateKey(at)
+    if (!this.dailyNotePath || !this.dailyNotesArchiveDir) {
+      return { dryRun, archived: false, wouldArchive: false, reason: 'not-configured', today, actions: [], keptDates: [] }
+    }
+    if (!dryRun && !this.dailyNoteAutoArchive) {
+      return { dryRun, archived: false, wouldArchive: false, reason: 'disabled', today, actions: [], keptDates: [] }
+    }
+    const run = async () => {
+      let rawText = ''
+      try {
+        rawText = await readFile(this.dailyNotePath, 'utf8')
+      } catch (error) {
+        if (error?.code === 'ENOENT') {
+          return { dryRun, archived: false, wouldArchive: false, reason: 'no-active-note', today, actions: [], keptDates: [] }
+        }
+        throw error
+      }
+      const { sections } = this.parseDailyNoteSections(rawText)
+      const sectionsFound = sections.map((s) => ({ date: s.date, bodyChars: s.body.length }))
+      const pastSections = sections.filter((s) => s.date < today)
+      const keepSections = sections.filter((s) => s.date >= today)
+      const archivable = pastSections.filter((s) => s.body.length >= 60)
+      if (!archivable.length) {
+        return {
+          dryRun,
+          archived: false,
+          wouldArchive: false,
+          reason: pastSections.length ? 'below-min-chars' : 'no-past-section',
+          today,
+          activePath: this.dailyNotePath,
+          archiveDir: this.dailyNotesArchiveDir,
+          sectionsFound,
+          actions: [],
+          keptDates: keepSections.map((s) => s.date),
+        }
+      }
+
+      const isSinglePastOnly = sections.length === 1 && archivable.length === 1 && keepSections.length === 0
+      const planned = []
+      for (const section of archivable) {
+        const archiveContent = isSinglePastOnly
+          ? rawText
+          : `# 今天好玩的事\n\n${section.rawSegment.trim()}\n`
+        const archiveHash = sha256(archiveContent)
+        const primaryPath = join(this.dailyNotesArchiveDir, `${section.date}.md`)
+        let existingText = null
+        try {
+          existingText = await readFile(primaryPath, 'utf8')
+        } catch (error) {
+          if (error?.code !== 'ENOENT') throw error
+        }
+        if (existingText === null) {
+          planned.push({
+            type: 'copy-new',
+            date: section.date,
+            bodyChars: section.body.length,
+            targetPath: primaryPath,
+            targetFile: `${section.date}.md`,
+            bytes: Buffer.byteLength(archiveContent, 'utf8'),
+            sha256: archiveHash,
+            content: archiveContent,
+          })
+        } else if (sha256(existingText) === archiveHash) {
+          planned.push({
+            type: 'dedup-skip',
+            date: section.date,
+            bodyChars: section.body.length,
+            targetPath: primaryPath,
+            targetFile: `${section.date}.md`,
+            bytes: Buffer.byteLength(archiveContent, 'utf8'),
+            sha256: archiveHash,
+            content: null,
+          })
+        } else {
+          let suffix = 2
+          let resolved = null
+          while (!resolved) {
+            const candidateFile = `${section.date}-${suffix}.md`
+            const candidatePath = join(this.dailyNotesArchiveDir, candidateFile)
+            let candidateExisting = null
+            try {
+              candidateExisting = await readFile(candidatePath, 'utf8')
+            } catch (error) {
+              if (error?.code !== 'ENOENT') throw error
+            }
+            if (candidateExisting === null) {
+              resolved = {
+                type: 'copy-conflict',
+                date: section.date,
+                bodyChars: section.body.length,
+                primaryPath,
+                targetPath: candidatePath,
+                targetFile: candidateFile,
+                bytes: Buffer.byteLength(archiveContent, 'utf8'),
+                sha256: archiveHash,
+                content: archiveContent,
+              }
+            } else if (sha256(candidateExisting) === archiveHash) {
+              resolved = {
+                type: 'dedup-skip',
+                date: section.date,
+                bodyChars: section.body.length,
+                primaryPath,
+                targetPath: candidatePath,
+                targetFile: candidateFile,
+                bytes: Buffer.byteLength(archiveContent, 'utf8'),
+                sha256: archiveHash,
+                content: null,
+              }
+            } else {
+              suffix += 1
+            }
+          }
+          planned.push(resolved)
+        }
+      }
+
+      const newActiveContent = keepSections.length > 0
+        ? `# 今天好玩的事\n\n${keepSections.map((s) => s.rawSegment.trim()).join('\n\n')}\n`
+        : `# 今天好玩的事\n\n## ${today}\n\n`
+
+      const publicActions = planned.map(({ content: _omit, ...rest }) => rest)
+      if (dryRun) {
+        return {
+          dryRun: true,
+          archived: false,
+          wouldArchive: true,
+          reason: 'ready',
+          today,
+          activePath: this.dailyNotePath,
+          archiveDir: this.dailyNotesArchiveDir,
+          sectionsFound,
+          actions: publicActions,
+          keptDates: keepSections.map((s) => s.date),
+          newActivePreview: newActiveContent.slice(0, 240),
+        }
+      }
+
+      await mkdir(this.dailyNotesArchiveDir, { recursive: true })
+      for (const item of planned) {
+        if (item.content !== null) {
+          await this.atomicWriteText(item.targetPath, item.content)
+        }
+      }
+      const backupFile = await this.backupDailyNoteSnapshot(rawText, at)
+      await this.atomicWriteText(this.dailyNotePath, newActiveContent)
+
+      const hasConflict = publicActions.some((a) => a.type === 'copy-conflict')
+      const event = {
+        at,
+        type: 'daily-note-auto-archive',
+        today,
+        hasConflict,
+        actions: publicActions,
+        keptDates: keepSections.map((s) => s.date),
+        backupFile,
+      }
+      this.events.push(event)
+      await this.append('events.jsonl', event)
+
+      let scanResult = null
+      if (this.llm && this.dailyNotesArchiveDir) {
+        scanResult = await this.scanArchivedDailyNotes().catch(() => null)
+      }
+      return {
+        dryRun: false,
+        archived: true,
+        wouldArchive: true,
+        reason: 'archived',
+        today,
+        activePath: this.dailyNotePath,
+        archiveDir: this.dailyNotesArchiveDir,
+        sectionsFound,
+        actions: publicActions,
+        keptDates: keepSections.map((s) => s.date),
+        backupFile,
+        scanResult,
+      }
+    }
+
+    if (dryRun) return run()
+    if (this.autoArchiveInFlight) return this.autoArchiveInFlight
+    const task = run()
+    this.autoArchiveInFlight = task
+    try {
+      return await task
+    } finally {
+      this.autoArchiveInFlight = null
+    }
+  }
+
+  async refreshDailyNotesCache({ at = now(), skipAutoArchive = false } = {}) {
+    if (!skipAutoArchive && this.dailyNoteAutoArchive && this.dailyNotePath && this.dailyNotesArchiveDir) {
+      await this.autoArchiveDailyNoteIfNeeded({ at }).catch(() => {})
+    }
     let activeText = ''
     let activeMtimeMs = 0
     if (this.dailyNotePath) {
@@ -1847,7 +2116,7 @@ class MemoryEngine {
     if (this.dailyNotesArchiveDir) {
       try {
         const entries = (await readdir(this.dailyNotesArchiveDir))
-          .filter((file) => /^\d{4}-\d{2}-\d{2}\.md$/u.test(file))
+          .filter((file) => /^\d{4}-\d{2}-\d{2}(?:-\d+)?\.md$/u.test(file))
           .sort()
           .reverse()
         archiveCount = entries.length
@@ -1905,7 +2174,7 @@ class MemoryEngine {
     if (lastRemMs && Number.isFinite(atMs) && (atMs - lastRemMs) < this.dailyNoteReminderCooldownMs) {
       return ''
     }
-    await this.refreshDailyNotesCache()
+    await this.refreshDailyNotesCache({ at })
     const { activeText, activeMtimeMs } = this.dailyNotesCache
     const parsed = this.extractDailyNoteBody(activeText)
     const today = this.todayDateKey(at)
@@ -1963,7 +2232,7 @@ class MemoryEngine {
       let entries = []
       try {
         entries = (await readdir(this.dailyNotesArchiveDir))
-          .filter((file) => /^\d{4}-\d{2}-\d{2}\.md$/u.test(file))
+          .filter((file) => /^\d{4}-\d{2}-\d{2}(?:-\d+)?\.md$/u.test(file))
           .sort()
           .reverse()
           .slice(0, 3)
@@ -1985,7 +2254,7 @@ class MemoryEngine {
           continue
         }
         scanned += 1
-        const noteDate = file.replace(/\.md$/u, '')
+        const noteDate = file.replace(/(?:-\d+)?\.md$/u, '')
         const messages = [
           {
             role: 'system',
@@ -2153,6 +2422,8 @@ class MemoryEngine {
       archivedCount: this.dailyNotesCache.archiveCount,
       lastReminderAt: this.dailyNotesState.lastReminderAt || null,
       pendingCandidates,
+      sessionConsolidation: this.sessionConsolidation,
+      dailyNoteAutoArchive: this.dailyNoteAutoArchive,
     }
   }
 
@@ -3152,7 +3423,9 @@ async function apply(ctx, config = {}) {
     }
     assistantSeq.set(sessionId, session.seq)
     await engine.consolidate()
-    if (engine.llm && engine.pendingConsolidationTurns(sessionId).length >= engine.llmEveryTurns) {
+    if (engine.llm
+      && engine.pendingConsolidationTurns(sessionId).length >= engine.llmEveryTurns
+      && await engine.shouldRunSessionConsolidation()) {
       await engine.consolidateSession(sessionId)
     }
     if (engine.llm && engine.dailyNotesArchiveDir) {

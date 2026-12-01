@@ -1,5 +1,10 @@
 # 更新说明
 
+## 0.1.31 - 2026-12-01
+
+- **停掉旧碎片日常层（独立开关 `sessionConsolidation`）**：新增 `sessionConsolidation`（`'off' | 'fallback' | 'on'`，配置 `dailyNotePath` 时默认 `'fallback'`，未配置默认 `'on'`）。`'off'` 下停止自动调用 `consolidateSession` 且 `writeMode:'auto'` 入库只存原始 turn 不再出碎片日常卡；`'fallback'` 仅在无随手本或随手本超过 24 小时未修改时兜底触发；手动 `consolidate`、已有 daily 卡自然过期与 `scanArchivedDailyNotes` 归档提炼均不受影响。
+- **跨天自动归档（`dailyNoteAutoArchive`，默认 `true`）**：在 `refreshDailyNotesCache` 时检查随手本日期标题（按 `Asia/Shanghai` 早于今天且正文 ≥ 60 字），支持原子写入归档（`.tmp` + `rename`）、同哈希幂等跳过、内容冲突另存 `YYYY-MM-DD-2.md` 并记事件日志、同文件含昨天与今天双日期段时仅搬走昨天保留今天原文，以及清空前自动备份至 `daily-note-backups/`（轮转保留最近 7 份）；归档后立刻触发 `scanArchivedDailyNotes`，跨天唤醒提醒不再提示「请归档」，保留「补两句」提醒。支持 `dryRun` 演练只打印动作不落盘。
+
 ## 0.1.30 - 2026-12-01
 
 - **每日随手笔记联动（写 + 读）**：支持配置 `dailyNotePath` 与 `dailyNotesArchiveDir`。仅在 `reserved2` 自动唤醒（带 `【当前唤醒】`）且距离上次更新笔记新增足够对话时，自动拼入轻量「随手笔记提醒」（带冷却、写完静音、不打扰正常聊天，跨天未归档时顺带提醒归档）；新开会话接续自动轻注入今日随手笔记（今日清空时自动回退昨日归档摘录）。
