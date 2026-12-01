@@ -273,28 +273,48 @@ function puppetQueryAnchors(query) {
 
 const PUPPET_SEGMENTER = new Intl.Segmenter('zh-Hans', { granularity: 'word' })
 const RETRIEVAL_STOP_WORDS = new Set(
-  '爸爸 鱼鱼 小鱼 知鱼 臭鱼 小臭鱼 大肥鱼 沈知鱼 我 你 他 她 它 我们 咱们 这个 那个 这样 那样 怎么 什么 为什么 哪一个 哪些 一下 一点 刚才 刚刚 今天 明天 昨天 现在 时候 事情 东西 觉得 可以 应该 已经 还是 就是 只是 如果 要是 好像 然后 因为 所以 但是 不过 还有 或者 而且 真的 确实 哈哈 哈哈哈 嗯嗯 好的 行吧 嘛 呀 啊 呢 吧 哦 啦 了 的 地 得 着 过 是 在 有 和 跟 给 把 被 让 要 会 能 去 来 说 听 看 想 做 弄 搞 写 改 换 玩 吃 喝 睡 起来 过来 过去 一下 看看 聊聊'.split(' '),
+  '记得 还记得 记住 爸爸 鱼鱼 小鱼 知鱼 臭鱼 小臭鱼 大肥鱼 沈知鱼 我 你 他 她 它 我们 咱们 这个 那个 这样 那样 怎么 什么 为什么 哪一个 哪些 一下 一点 刚才 刚刚 今天 明天 昨天 现在 时候 事情 东西 觉得 可以 应该 已经 还是 就是 只是 如果 要是 好像 然后 因为 所以 但是 不过 还有 或者 而且 真的 确实 哈哈 哈哈哈 嗯嗯 好的 行吧 嘛 呀 啊 呢 吧 哦 啦 了 的 地 得 着 过 是 在 有 和 跟 给 把 被 让 要 会 能 去 来 说 听 看 想 做 弄 搞 写 改 换 玩 吃 喝 睡 起来 过来 过去 一下 看看 聊聊'.split(' '),
 )
 
 function segmentTokens(text) {
   const result = new Set()
   const norm = normalize(text)
   if (!norm) return result
+  const isHan = (value) => /^\p{Script=Han}+$/u.test(value)
+  const addToken = (token) => {
+    if (token && !RETRIEVAL_STOP_WORDS.has(token)) result.add(token)
+  }
+  let singleRun = []
+  const flushRun = () => {
+    // 词典外的人名/昵称/宠物名会被切成单字（旺财→旺/财），把连续非停用单字拼回去并补二字组
+    if (singleRun.length >= 2) {
+      const joined = singleRun.join('')
+      if (joined.length <= 4) addToken(joined)
+      for (let i = 0; i <= singleRun.length - 2; i += 1) addToken(singleRun[i] + singleRun[i + 1])
+    }
+    singleRun = []
+  }
   for (const { isWordLike, segment } of PUPPET_SEGMENTER.segment(norm)) {
-    if (!isWordLike) continue
+    if (!isWordLike) {
+      flushRun()
+      continue
+    }
     const token = segment.trim()
-    if (!token || RETRIEVAL_STOP_WORDS.has(token)) continue
+    if (!token) continue
     const chars = [...token]
+    if (chars.length === 1 && isHan(token) && !LEXICAL_STOP_CHARS.has(token) && !RETRIEVAL_STOP_WORDS.has(token)) {
+      singleRun.push(token)
+      continue
+    }
+    flushRun()
     if (chars.length >= 2 && /[\p{L}\p{N}]/u.test(token)) {
-      result.add(token)
-      if (chars.length >= 4 && /^\p{Script=Han}+$/u.test(token)) {
-        for (let i = 0; i <= chars.length - 2; i += 1) {
-          const sub = chars.slice(i, i + 2).join('')
-          if (!RETRIEVAL_STOP_WORDS.has(sub)) result.add(sub)
-        }
+      addToken(token)
+      if (chars.length >= 4 && isHan(token)) {
+        for (let i = 0; i <= chars.length - 2; i += 1) addToken(chars.slice(i, i + 2).join(''))
       }
     }
   }
+  flushRun()
   return result
 }
 
@@ -1360,8 +1380,8 @@ class MemoryEngine {
         if (item.legacy || item.semantic || item.reviewedHistory) return true
         if (reference) return item.focusScore >= 0.2
         if (mealHistory) return true
-        if (commitmentIntent && item.memory.kind === 'commitment') return true
-        if (relationshipIntent && item.memory.kind === 'relationship') return true
+        if (commitmentIntent && item.memory.kind === 'commitment') return mode !== 'auto' || item.seg.distinctiveHits >= 1
+        if (relationshipIntent && item.memory.kind === 'relationship') return mode !== 'auto' || item.seg.distinctiveHits >= 1
         if (topic) {
           if (item.topicMatch) {
             return querySegTokens.size > 0
@@ -2744,4 +2764,5 @@ export {
   strength,
   compactMemory,
   compactRecallHits,
+  segmentTokens,
 }
