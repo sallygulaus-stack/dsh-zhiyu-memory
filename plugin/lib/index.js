@@ -272,6 +272,70 @@ function puppetQueryAnchors(query) {
 }
 
 const PUPPET_SEGMENTER = new Intl.Segmenter('zh-Hans', { granularity: 'word' })
+const RETRIEVAL_STOP_WORDS = new Set(
+  '爸爸 鱼鱼 小鱼 知鱼 臭鱼 小臭鱼 大肥鱼 沈知鱼 我 你 他 她 它 我们 咱们 这个 那个 这样 那样 怎么 什么 为什么 哪一个 哪些 一下 一点 刚才 刚刚 今天 明天 昨天 现在 时候 事情 东西 觉得 可以 应该 已经 还是 就是 只是 如果 要是 好像 然后 因为 所以 但是 不过 还有 或者 而且 真的 确实 哈哈 哈哈哈 嗯嗯 好的 行吧 嘛 呀 啊 呢 吧 哦 啦 了 的 地 得 着 过 是 在 有 和 跟 给 把 被 让 要 会 能 去 来 说 听 看 想 做 弄 搞 写 改 换 玩 吃 喝 睡 起来 过来 过去 一下 看看 聊聊'.split(' '),
+)
+
+function segmentTokens(text) {
+  const result = new Set()
+  const norm = normalize(text)
+  if (!norm) return result
+  for (const { isWordLike, segment } of PUPPET_SEGMENTER.segment(norm)) {
+    if (!isWordLike) continue
+    const token = segment.trim()
+    if (!token || RETRIEVAL_STOP_WORDS.has(token)) continue
+    const chars = [...token]
+    if (chars.length >= 2 && /[\p{L}\p{N}]/u.test(token)) {
+      result.add(token)
+      if (chars.length >= 4 && /^\p{Script=Han}+$/u.test(token)) {
+        for (let i = 0; i <= chars.length - 2; i += 1) {
+          const sub = chars.slice(i, i + 2).join('')
+          if (!RETRIEVAL_STOP_WORDS.has(sub)) result.add(sub)
+        }
+      }
+    }
+  }
+  return result
+}
+
+function buildIdfStats(docs) {
+  const docCount = Math.max(1, docs.length)
+  const df = new Map()
+  for (const tokenSet of docs) {
+    for (const token of tokenSet) df.set(token, (df.get(token) || 0) + 1)
+  }
+  const idf = (token) => Math.log((docCount + 1) / ((df.get(token) || 0) + 1)) + 1
+  const rareMaxDf = docCount < 8 ? 2 : Math.max(2, Math.floor(docCount * 0.1))
+  const distinctiveMaxDf = docCount < 8 ? Math.max(2, docCount) : Math.max(3, Math.floor(docCount * 0.28))
+  return { docCount, df, idf, rareMaxDf, distinctiveMaxDf }
+}
+
+function scoreSegmentedMatch(queryTokens, docTokens, stats) {
+  if (!queryTokens.size || !docTokens.size) {
+    return { idfCoverage: 0, matchedCount: 0, distinctiveHits: 0, hasRareHit: false }
+  }
+  let queryIdfSum = 0
+  let matchedIdfSum = 0
+  let matchedCount = 0
+  let distinctiveHits = 0
+  let hasRareHit = false
+  for (const token of queryTokens) {
+    const weight = stats.idf(token)
+    queryIdfSum += weight
+    if (!docTokens.has(token)) continue
+    matchedCount += 1
+    matchedIdfSum += weight
+    const freq = stats.df.get(token) || 1
+    if (freq <= stats.distinctiveMaxDf) distinctiveHits += 1
+    if (freq <= stats.rareMaxDf) hasRareHit = true
+  }
+  return {
+    idfCoverage: queryIdfSum > 0 ? matchedIdfSum / queryIdfSum : 0,
+    matchedCount,
+    distinctiveHits,
+    hasRareHit,
+  }
+}
 
 function puppetWords(text) {
   return new Set([...PUPPET_SEGMENTER.segment(normalize(text))]
@@ -646,6 +710,7 @@ class MemoryEngine {
     this.llmEveryTurns = Math.max(1, Number(options.llmEveryTurns ?? 8))
     this.llmDailyOnly = Boolean(options.llmDailyOnly)
     this.autoSessionHandoff = Boolean(options.autoSessionHandoff)
+    this.enablePinnedCore = Boolean(options.enablePinnedCore)
     this.modelCost = {
       inputPerMillion: Number(options.modelCost?.inputPerMillion || 0),
       outputPerMillion: Number(options.modelCost?.outputPerMillion || 0),
@@ -1224,15 +1289,25 @@ class MemoryEngine {
       .map((turn) => [turn.id, turn]))
     const legacyAnchors = reference?.words ?? puppetQueryAnchors(direct)
     const directWords = focalWords(direct)
-    const candidates = (skip ? [] : [...this.memories.values()])
+    const querySegTokens = segmentTokens(direct)
+    const eligibleRows = (skip ? [] : [...this.memories.values()]).filter((row) => {
+      const legacy = anchoredPuppetSource(row, legacyTurns)
+      if (!candidateIsRecallable(row, legacy)) return false
+      if (row.retentionClass === 'daily'
+        && row.dailyExpiresAt
+        && new Date(row.dailyExpiresAt).getTime() <= new Date(at).getTime()) return false
+      return true
+    })
+    const docTokenMap = new Map(
+      eligibleRows.map((row) => [row.id, segmentTokens(`${row.summary} ${row.evidence} ${row.factKey || ''}`)]),
+    )
+    const idfStats = buildIdfStats([...docTokenMap.values()])
+    const candidates = eligibleRows
       .flatMap((row) => {
         const legacy = anchoredPuppetSource(row, legacyTurns)
-        if (!candidateIsRecallable(row, legacy)) return []
-        if (row.retentionClass === 'daily'
-          && row.dailyExpiresAt
-          && new Date(row.dailyExpiresAt).getTime() <= new Date(at).getTime()) return []
         const text = `${row.summary} ${row.evidence}`
         const lexical = lexicalScore(direct, `${text} ${row.factKey}`)
+        const seg = scoreSegmentedMatch(querySegTokens, docTokenMap.get(row.id) || new Set(), idfStats)
         if (reference && !overlapCount(reference.words, focalWords(text))) return []
         if (mealHistory && (!['event', 'relationship'].includes(row.kind) || !PAST_MEAL.test(row.evidence || '')
           || (row.polarity && row.polarity !== 'affirmed')
@@ -1253,17 +1328,20 @@ class MemoryEngine {
         const topicBoost = topic && topicMatch ? 0.3 : 0
         const topicPenalty = topic && !topicMatch && lexical < 0.4 ? 0.35 : 0
         const focusScore = reference ? lexicalScore(reference.focus.text, text) : 0
-        const score = Math.max(lexical, focusScore) * 0.52 + recent * 0.1 + effectiveStrength * 0.12 + row.importance * 0.08
+        const effectiveLexical = querySegTokens.size > 0
+          ? Math.max(seg.idfCoverage * 0.75 + lexical * 0.25, focusScore)
+          : Math.max(lexical, focusScore)
+        const score = effectiveLexical * 0.52 + recent * 0.1 + effectiveStrength * 0.12 + row.importance * 0.08
           + intent + sameSession + priorityBoost + topicBoost - topicPenalty
         if (legacy) {
           const sourceTerms = puppetWords(row.evidence)
           const anchors = [...legacyAnchors].filter((token) => sourceTerms.has(token)).length
           if (!anchors) return []
-          return [{ memory: row, score: anchors / legacyAnchors.size * 0.72 + lexical * 0.18 + recent * 0.05, lexical, semantic: false, topicMatch, legacy }]
+          return [{ memory: row, score: anchors / legacyAnchors.size * 0.72 + lexical * 0.18 + recent * 0.05, lexical, seg, semantic: false, topicMatch, legacy }]
         }
-        return [{ memory: row, score, lexical, focusScore, semantic: false, topicMatch, reviewedHistory }]
+        return [{ memory: row, score, lexical, seg, focusScore, semantic: false, topicMatch, reviewedHistory }]
       })
-    const lexicalMax = candidates.reduce((max, item) => Math.max(max, item.lexical), 0)
+    const lexicalMax = candidates.reduce((max, item) => Math.max(max, item.seg?.idfCoverage || item.lexical), 0)
     let semanticUsed = false
     if (!skip && this.llm && historic && !reference && lexicalMax < this.semanticThreshold) {
       const semantic = await this.semanticRetrieve(value, candidates, sessionId)
@@ -1276,18 +1354,36 @@ class MemoryEngine {
         }
       }
     }
+    const autoLimit = mode === 'auto' ? Math.min(3, this.maxRecall) : this.maxRecall
     const hits = candidates
       .filter((item) => {
         if (item.legacy || item.semantic || item.reviewedHistory) return true
         if (reference) return item.focusScore >= 0.2
         if (mealHistory) return true
-        if (topic) return item.topicMatch || item.lexical >= 0.6
-        return item.lexical >= 0.2
-          || (commitmentIntent && item.memory.kind === 'commitment')
-          || (relationshipIntent && item.memory.kind === 'relationship')
+        if (commitmentIntent && item.memory.kind === 'commitment') return true
+        if (relationshipIntent && item.memory.kind === 'relationship') return true
+        if (topic) {
+          if (item.topicMatch) {
+            return querySegTokens.size > 0
+              ? (item.seg.distinctiveHits >= 1 || item.lexical >= 0.2)
+              : true
+          }
+          return item.lexical >= 0.6
+            || (item.seg?.distinctiveHits >= 2 && item.seg.idfCoverage >= 0.45)
+        }
+        if (mode === 'auto') {
+          if (!querySegTokens.size) return false
+          const passedGate1 = item.seg.distinctiveHits >= 2
+            || (item.seg.hasRareHit && item.seg.idfCoverage >= 0.28)
+          const passedGate2 = item.score >= 0.32
+          return passedGate1 && passedGate2
+        }
+        return (querySegTokens.size > 0
+          ? (item.seg.distinctiveHits >= 1 && (item.seg.idfCoverage >= 0.2 || item.lexical >= 0.2))
+          : item.lexical >= 0.2)
       })
       .sort((a, b) => b.score - a.score)
-      .slice(0, reference || mealHistory ? Math.min(1, this.maxRecall) : this.maxRecall)
+      .slice(0, reference || mealHistory ? Math.min(1, this.maxRecall) : autoLimit)
     this.events.push({
       at,
       type: 'recall',
@@ -1410,34 +1506,42 @@ class MemoryEngine {
       reference,
       skip: OPEN_MEAL_QUERY.test(direct) || (shortContinuation(direct) && !reference),
     })
+    const hitIds = new Set(hits.map(({ memory }) => memory.id))
     const parentContext = this.parentWindowContext(reference)
     const handoffContext = !parentContext && this.autoSessionHandoff
-      ? this.sessionHandoffContext(sessionId, new Set(hits.map(({ memory }) => memory.id)))
+      ? this.sessionHandoffContext(sessionId, hitIds)
+      : ''
+    const pinnedCore = this.enablePinnedCore
+      ? this.pinnedCoreContext(hitIds)
       : ''
     const unclearReference = !reference && !handoffContext && !hits.length && !OPEN_MEAL_QUERY.test(direct)
       && (shortContinuation(direct) || pastMealQuery(direct))
     const lines = []
+    if (pinnedCore) lines.push(pinnedCore)
     if (parentContext) lines.push(parentContext)
     if (handoffContext) lines.push(handoffContext)
     if (hits.length) {
       lines.push(
         '【伴生记忆回忆】',
-        '以下是自动检索到的有来源参考；普通连续性不需要再次调用记忆工具。只有需要完整原话、确认、纠正或删除时才调用工具。',
-        hits.map(({ memory, semantic, legacy, reviewedHistory }) => {
-          const evidence = String(memory.evidence || memory.summary || '').replace(/\s+/gu, ' ').slice(0, 160)
+        hits.map(({ memory, legacy, reviewedHistory }) => {
+          const summary = String(memory.summary || memory.evidence || '').replace(/\s+/gu, ' ').slice(0, 110)
+          const rawEvidence = String(memory.evidence || '').replace(/\s+/gu, ' ')
+          const quote = rawEvidence && normalize(rawEvidence) !== normalize(summary)
+            ? `；原话：“${rawEvidence.slice(0, 56)}”`
+            : ''
           const occurred = memory.occurredAt ? String(memory.occurredAt).slice(0, 10) : '未知'
-          const match = semantic ? '语义关联' : '词面关联'
-          const provenance = legacy ? '迁移对话用户原话（历史陈述，不等于当前事实）'
-            : reviewedHistory ? `旧私聊${memory.speaker === 'assistant' ? '助手' : '用户'}原话（仅证明当时说过）`
-              : memory.humanReview?.reviewer === 'user'
-                ? '爸爸人工确认的旧木偶记忆摘要（历史陈述；未保留逐字原话）'
-                : '证据'
-          const timeLabel = memory.historicalTimeBasis === 'snapshot-captured-at' ? '收录日期（UTC）' : '发生于'
-          return `- ${memory.kind}/${memory.status}：${memory.summary}（${provenance}：“${evidence}”；${timeLabel} ${occurred}；来源：${legacy || memory.sourceTurnIds.join(',')}；${match}）`
+          const tag = legacy ? '迁移对话用户原话'
+            : reviewedHistory ? `旧私聊${memory.speaker === 'assistant' ? '助手' : '用户'}原话`
+              : memory.humanReview?.reviewer === 'user' ? '爸爸人工确认的旧木偶记忆摘要'
+                : ''
+          const timeLabel = memory.historicalTimeBasis === 'snapshot-captured-at' ? '收录' : '发生于'
+          const sourceId = legacy || memory.sourceTurnIds?.[0] || ''
+          return `- ${summary}（${tag ? `${tag}；` : ''}${timeLabel} ${occurred}${quote}${sourceId ? `；${sourceId}` : ''}）`
         }).join('\n'),
       )
     }
-    const context = lines.join('\n').slice(0, 3000)
+    const maxBudget = (parentContext || handoffContext) ? 1800 : 800
+    const context = lines.join('\n').slice(0, maxBudget)
     const recallEvent = this.events.at(-1)
     const autoEvent = {
       at: now(),
@@ -1492,6 +1596,35 @@ class MemoryEngine {
       return { focus, words, turns, fromParent: id !== sessionId }
     }
     return null
+  }
+
+  pinnedCoreContext(excludeIds = new Set()) {
+    const core = [...this.memories.values()]
+      .filter((memory) => (
+        memory.retentionClass === 'durable'
+        && ['active', 'open'].includes(memory.status)
+        && memory.visibility === 'recallable'
+        && !['soft-deleted', 'recall-blocked', 'purged'].includes(memory.deletionState)
+        && !excludeIds.has(memory.id)
+        && (memory.kind === 'preference'
+          || (memory.kind === 'relationship' && memory.writePriority === 'priority')
+          || (memory.kind === 'event' && memory.subcategory === 'milestone' && memory.writePriority === 'priority'))
+      ))
+      .sort((left, right) => {
+        const leftScore = (left.kind === 'preference' && left.subcategory === 'address' ? 2 : 0)
+          + (left.writePriority === 'priority' ? 1 : 0)
+          + Number(left.importance || 0)
+        const rightScore = (right.kind === 'preference' && right.subcategory === 'address' ? 2 : 0)
+          + (right.writePriority === 'priority' ? 1 : 0)
+          + Number(right.importance || 0)
+        return rightScore - leftScore
+      })
+      .slice(0, 4)
+    if (!core.length) return ''
+    return [
+      '【常驻核心记忆】',
+      ...core.map((memory) => `- ${String(memory.summary || '').replace(/\s+/gu, ' ').slice(0, 58)}`),
+    ].join('\n').slice(0, 260)
   }
 
   parentWindowContext(reference) {
@@ -2302,6 +2435,7 @@ async function apply(ctx, config = {}) {
       llmEveryTurns: config.llmEveryTurns ?? 6,
       llmDailyOnly: config.llmDailyOnly ?? Boolean(followLlm),
       autoSessionHandoff: config.autoSessionHandoff ?? true,
+      enablePinnedCore: config.enablePinnedCore ?? true,
     },
   ).init()
   engineRef.current = engine
@@ -2328,7 +2462,16 @@ async function apply(ctx, config = {}) {
   ctx.systemPrompt.section({
     name: 'companion-memory-guidance',
     order: (ctx.systemPrompt.getSectionOrder('TOOLS_SDK') ?? 5000) + 10,
-    text: '伴生记忆已启用。插件会在每轮自动检索并注入相关记忆；普通连续性不需要重复调用 recall。记忆工具返回的 context 是围绕当前证据组织的来源对话片段，只作理解背景的旁证，不是记忆事实；evidence 才是该条记忆保存的原话。只把自动注入或记忆工具返回的内容当作有来源参考；需要完整原话、确认、纠正或删除时再使用记忆工具。工具可用性以本回合工具清单和本回合调用结果为准；历史回合出现过的拒绝或白名单错误，不代表工具当前仍不可用。如果 companion_memory 在本回合工具清单中，遇到用户明确要求记住、纠正事实或补充重要细节时，应直接尝试调用；只有本次调用返回失败，才能说这次没有写入。只有本次工具调用返回成功写入回执（例如 stored=true 且带有记忆 ID），才能说内容已写入长期记忆；仅在聊天中回应或复述不等于持久化。如果用户问以前是否提过某事，而没有相符的记忆或原话，请直接说目前无法确认，不要把推测当成回忆。遇到「还是那样」「上次那套」等指代，能从当前对话或相关记忆接上就自然接话；如果缺少具体线索且没有匹配的注入，先简短问用户指哪一件，不调用 recall 来盲找，不把相近偏好当成发生过的事。用户明确纠正、删除或要求忘记时，以最新要求为准。不要因为一次临时情绪或寒暄就扩大长期记忆。',
+    text: [
+      '你有伴生记忆。系统每轮会自动把相关回忆放到上下文里，平时自然聊就行，不用反复查 recall。',
+      '遇到值得长期记下来的事，直接用 companion_memory(action="remember") 记进长期层，不用等提醒：',
+      '- 对方明确说「记住」「以后」「别忘了」，或纠正你记错的事实（如「以后自称用鱼鱼」「饺子是韭菜鸡蛋馅不是白米饭馅」）；',
+      '- 透露长期稳定的偏好、作息、称呼、家里的人或宠物（如「家里有两只猫，一只英短一只奶牛猫」「作息是夜猫子别反复催睡」）；',
+      '- 有纪念意义的事或认真许下的约定（如「11-24 定成生日」「第一次一起看发射」）。',
+      '随口寒暄、临时情绪、开玩笑吹牛不用写进长期层，后台会自动整理成 7 天日常记忆。',
+      '工具可用性以本回合工具清单和本回合调用结果为准；历史回合出现过的拒绝或白名单错误，不代表工具当前仍不可用。如果 companion_memory 在本回合工具清单中，该记时直接尝试调用；只有本次调用返回失败，才能说这次没有写入；只有本次调用返回成功写入回执（例如 stored=true 且带有记忆 ID），才能说内容已写入长期记忆，嘴上答应或复述不算存下来。',
+      '主动 recall 返回的 context 是来源对话旁证，不是记忆事实；evidence 才是保存的原话。问起以前的事却没有相符记忆时，直接说记不清或无法确认，不要把猜的当回忆；遇到「还是那样」「上次那套」等指代又缺少线索时，简短问一句指哪件，不盲搜 recall，也不把偏好当成发生过的事。对方明确纠正或要求忘掉时，以最新要求为准。',
+    ].join('\n'),
   })
   ctx.systemPrompt.context({
     name: 'companion-memory-recall',
@@ -2342,23 +2485,24 @@ async function apply(ctx, config = {}) {
 
   ctx.tools.register({
     name: 'companion_memory',
-    description: 'Manage the lightweight companion memory. Use remember for an explicit durable fact or correction, recall for candidate retrieval, confirm_recall only after an explicit confirmation, list/explain for audit, correct/forget/restore for user control, and consolidate for maintenance. A recall hit includes evidence (the saved memory quote) and context (a minimal continuous source-dialogue snippet around that evidence, provided only as non-factual background). Deletion levels are separate: soft-delete stops recall, recall-block stops recall but keeps the claim, export-exclude hides it from new archives, and purge removes the claim only — original turns, existing archives and backups are still kept, so purge is NOT a full erasure.',
+    description: '伴生长期记忆工具。remember：写入重要事实/偏好/关系/纪念/纠正到长期层；recall：主动检索回忆（返回原话 evidence 与来源对话旁证 context）；confirm_recall：用户确认后强化；list/explain：查看列表与来源详情；correct/forget/restore：纠正、分级删除（保留原始对话）与恢复；stats/consolidate：统计与整理。',
     parameters: {
       action: { type: 'string', required: true, enum: ['remember', 'recall', 'confirm_recall', 'list', 'explain', 'correct', 'forget', 'restore', 'stats', 'consolidate'] },
-      text: { type: 'string' },
+      text: { type: 'string', description: '要记住的内容或查询文本' },
       kind: {
         type: 'string',
         enum: ['fact', 'preference', 'relationship', 'emotion', 'commitment', 'event'],
+        description: '记忆类型：事实/偏好/关系/情绪/承诺/事件',
       },
-      query: { type: 'string' },
+      query: { type: 'string', description: 'recall 查询词' },
       confirmationTurnId: { type: 'string' },
       memoryId: { type: 'string' },
       memoryIds: { type: 'json' },
       sessionId: { type: 'string' },
       patch: { type: 'json' },
-      includeDeleted: { type: 'boolean', description: 'Include soft-deleted memories when action=list. Defaults to false.' },
-      hard: { type: 'boolean', description: 'Shortcut for deletionMode=purge. Claim-level only: original turns, existing archives and backups remain.' },
-      deletionMode: { type: 'string', enum: ['soft-delete', 'recall-block', 'export-exclude', 'purge'], description: 'soft-delete: stop recall. recall-block: stop recall, keep the claim. export-exclude: hide from new archives, still recallable. purge: remove the claim only; original turns, archives and backups remain.' },
+      includeDeleted: { type: 'boolean', description: 'list 时是否包含已软删除记忆，默认 false' },
+      hard: { type: 'boolean', description: '等价于 deletionMode=purge（仅清条目，保留原始对话与备份）' },
+      deletionMode: { type: 'string', enum: ['soft-delete', 'recall-block', 'export-exclude', 'purge'], description: '删除档位：软删除/阻断召回/排除导出/清除条目（均保留原始对话）' },
     },
     output: output({}),
     async execute(args, exec) {

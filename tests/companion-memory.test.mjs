@@ -475,14 +475,14 @@ test('数据完整性检查能发现损坏、重启恢复和异常退出残留',
   const clean = await store.integrityCheck()
   assert.equal(clean.ok, true)
   await import('node:fs/promises').then(({ writeFile }) => writeFile(
-    `${root}\\memories.jsonl.tmp`,
+    join(root, 'memories.jsonl.tmp'),
     '{"partial":',
     'utf8',
   ))
   const restart = await new ResearchStore(root).init({ test: true })
   assert.equal((await restart.integrityCheck()).ok, true)
   await import('node:fs/promises').then(({ appendFile }) => appendFile(
-    `${root}\\memories.jsonl`,
+    join(root, 'memories.jsonl'),
     '\n{"broken":',
     'utf8',
   ))
