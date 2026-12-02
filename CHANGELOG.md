@@ -1,5 +1,15 @@
 # 更新说明
 
+## 0.1.32 - 2026-12-02
+
+- **归档候选原话核对与来源标注**：`scanArchivedDailyNotes` 新增在当天及前后 1 天（±1 天，兼容跨午夜聊天）真实用户原话中做词面重合度核对（`≥ 0.4`）；核对到的自动挂上 `sourceTurnIds` / `verifiedTurnIds` 并设 `authority: 'user'`，未核对到的在 `promotionReason` 标明「【未在当天原话里核对到，仅出自她的笔记】」并设 `authority: 'assistant'`。
+- **近义去重与避重提示**：归档提炼前将最近 40 条已有长期记忆/待确认候选摘要传入模型避重，并对照已有长期与归档候选做 `segmentTokens` Jaccard ≥ 0.6 近义去重。
+- **异常隔离与静默降级**：`refreshDailyNotesCache` 遇到路径/权限等非 `ENOENT` 错误时记录 `dailyNotesLastError` 不再抛错；`agent/pre-step` 包裹 `guarded()` 保护，异常写入 `metrics.jsonl`（`pre-step-error`）不拖累聊天回合。
+- **新会话接续合并与提示词明确化**：新会话接续改为合并随手笔记与笔记之后新产生的日常摘要（最多 3 条）；注入笔记引导语明确标明「仅作近期背景参考，非已核验的长期事实」。
+- **兼容带时段日期标题**：随手本解析与跨天自动归档兼容 `## YYYY-MM-DD 凌晨/中午` 等带时段二级标题并按同日期合并分段；修复提醒测试中的固定日期时间炸弹并新增 `tests/daily-notes-hardening.test.mjs`。
+- **第 2 层独立工具 `daily_note_append` 与转化率追踪**：新增开关 `enableDailyNoteAppendTool`（默认 `false`，白名单放行后开启），注册单参数工具 `daily_note_append(text)`，使用 `appendFile` 仅追加写入并自动对齐日期与时间戳；提醒文案与人设引导同步切换为引导调用该工具，并在 `events.jsonl` 记录提醒后 30 分钟写入转化率（`daily-note-reminder-outcome`）。
+- **第 4 层跨天缺记/未覆盖对话自动代记（影子模式优先）**：新增 `dailyNoteAutoDraftMode`（`off | shadow | live`，默认 `shadow`），按「未覆盖有效对话数」而非笔记字数触发（最多回补 3 天），强制校验每条代记的 `sourceTurnIds` 与原话连续子串；`shadow` 模式仅输出预览至 `daily-note-shadow/` 不污染归档与长期候选；`live` 模式写入旁路 `YYYY-MM-DD-auto.md` + 旁路 JSON，更新扫描器与接续正则识别 `-auto.md`、剥离 HTML 注释、区分「昨日系统代记摘录」并支持硬 `turn_id` 核对（全量 154/154 通过）。
+
 ## 0.1.31 - 2026-12-01
 
 - **停掉旧碎片日常层（独立开关 `sessionConsolidation`）**：新增 `sessionConsolidation`（`'off' | 'fallback' | 'on'`，配置 `dailyNotePath` 时默认 `'fallback'`，未配置默认 `'on'`）。`'off'` 下停止自动调用 `consolidateSession` 且 `writeMode:'auto'` 入库只存原始 turn 不再出碎片日常卡；`'fallback'` 仅在无随手本或随手本超过 24 小时未修改时兜底触发；手动 `consolidate`、已有 daily 卡自然过期与 `scanArchivedDailyNotes` 归档提炼均不受影响。

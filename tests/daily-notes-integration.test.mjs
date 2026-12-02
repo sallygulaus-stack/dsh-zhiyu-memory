@@ -38,7 +38,14 @@ test('自动唤醒随手笔记提醒：新对话达标触发、冷却期内不�
   const archiveDir = join(notesDir, '好玩的事')
   await mkdir(archiveDir, { recursive: true })
   const activeNote = join(notesDir, '今天好玩的事-每日随手笔记.md')
-  await writeFile(activeNote, '# 今天好玩的事\n\n## 2026-12-01\n\n上午聊了一点家常。\n', 'utf8')
+  const futureBase = Date.now() + 60_000
+  const heading = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date(futureBase - 24 * 3600 * 1000))
+  await writeFile(activeNote, `# 今天好玩的事\n\n## ${heading}\n\n上午聊了一点家常。\n`, 'utf8')
 
   const engine = await new MemoryEngine(join(root, 'mem'), 6, {
     timezone: 'Asia/Shanghai',
@@ -49,7 +56,6 @@ test('自动唤醒随手笔记提醒：新对话达标触发、冷却期内不�
     dailyNoteReminderCooldownMs: 3600 * 1000,
   }).init()
 
-  const futureBase = Date.now() + 60_000
   for (let i = 0; i < 3; i += 1) {
     await engine.ingest({
       sessionId: 's1',
@@ -73,11 +79,11 @@ test('自动唤醒随手笔记提醒：新对话达标触发、冷却期内不�
   assert.equal(reminder2, '')
 
   // 跨天且昨天有足够内容未归档 -> 提示归档
-  await writeFile(activeNote, '# 今天好玩的事\n\n## 2026-12-01\n\n' + '今天发生了很多有趣的事情，中午吃了羊肉抓饭，晚上吃了金枪鱼海苔泡菜拌饭，还聊了很久关于未来买显卡的事情。'.repeat(2), 'utf8')
-  const nextDay = '2026-12-02T02:00:00.000Z'
+  await writeFile(activeNote, `# 今天好玩的事\n\n## ${heading}\n\n` + '今天发生了很多有趣的事情，中午吃了羊肉抓饭，晚上吃了金枪鱼海苔泡菜拌饭，还聊了很久关于未来买显卡的事情。'.repeat(2), 'utf8')
+  const nextDay = new Date(futureBase + 2 * 3600 * 1000).toISOString()
   const reminder3 = await engine.dailyNoteWakeupReminder('s2', { at: nextDay })
   assert.match(reminder3, /还没归档到/u)
-  assert.match(reminder3, /2026-12-01\.md/u)
+  assert.ok(reminder3.includes(`${heading}.md`))
 })
 
 test('归档笔记提炼待升长期（无 reasoningEffort 参数、同哈希不重复调模型），一键升长期后可召回', async () => {
