@@ -748,6 +748,8 @@ class MemoryEngine {
     this.dailyNoteReminderMinTurns = Math.max(1, Number(options.dailyNoteReminderMinTurns ?? 6))
     this.dailyNoteReminderCooldownMs = Math.max(0, Number(options.dailyNoteReminderCooldownMs ?? 2 * 3600 * 1000))
     this.dailyNoteMaxInjectChars = Math.max(200, Number(options.dailyNoteMaxInjectChars ?? 900))
+    this.dailyNoteHandoffDays = Math.max(1, Number(options.dailyNoteHandoffDays ?? 3))
+    this.dailyNoteHandoffMaxChars = Math.max(1000, Number(options.dailyNoteHandoffMaxChars ?? 12_000))
     this.dailyNotesState = {
       lastReminderAt: null,
       processedArchives: {},
@@ -755,7 +757,16 @@ class MemoryEngine {
       archivedSourceMtimes: {},
       autoDraftedDates: {},
     }
-    this.dailyNotesCache = { activeText: '', activeMtimeMs: 0, archiveText: '', archiveFile: '', archiveCount: 0 }
+    this.dailyNotesCache = {
+      activeText: '',
+      activeMtimeMs: 0,
+      archiveText: '',
+      archiveFile: '',
+      archiveCount: 0,
+      archiveEntries: [],
+      cacheSignature: '',
+      renderedBlock: '',
+    }
     this.archiveScanInFlight = null
     this.autoArchiveInFlight = null
     this.autoDraftInFlight = null
@@ -1568,7 +1579,7 @@ class MemoryEngine {
     return confirmed
   }
 
-  async context(sessionId, query) {
+  async context(sessionId, query, { includeDailyNotes = true } = {}) {
     const originalQuery = String(query ?? '').trim()
     const direct = stripRetrievalWrapper(originalQuery)
     const reference = this.contextReference(sessionId, direct)
@@ -1586,6 +1597,7 @@ class MemoryEngine {
     if (this.dailyNotePath || this.dailyNotesArchiveDir) {
       await this.refreshDailyNotesCache()
     }
+    const dailyNotesBlock = includeDailyNotes ? this.dailyNoteHandoffBlock() : ''
     const parentContext = this.parentWindowContext(reference)
     const handoffContext = !parentContext && this.autoSessionHandoff
       ? this.sessionHandoffContext(sessionId, hitIds)
@@ -1620,7 +1632,8 @@ class MemoryEngine {
       )
     }
     const maxBudget = (parentContext || handoffContext) ? 2200 : 800
-    const context = lines.join('\n').slice(0, maxBudget)
+    const retrievalContext = lines.join('\n').slice(0, maxBudget)
+    const context = [dailyNotesBlock, retrievalContext].filter(Boolean).join('\n\n')
     const recallEvent = this.events.at(-1)
     const autoEvent = {
       at: now(),
@@ -1791,9 +1804,9 @@ class MemoryEngine {
       }
     }
 
-    const dailyNoteBlock = this.dailyNoteHandoffBlock()
+    const hasDailyNote = Boolean(this.dailyNoteHandoffBlock())
     const dailyCutoff = Date.now() - 48 * 3600 * 1000
-    const noteMtime = dailyNoteBlock && this.dailyNotesCache.activeText ? Number(this.dailyNotesCache.activeMtimeMs || 0) : 0
+    const noteMtime = hasDailyNote && this.dailyNotesCache.activeText ? Number(this.dailyNotesCache.activeMtimeMs || 0) : 0
     const recentDaily = [...this.memories.values()]
       .filter((memory) => (
         memory.retentionClass === 'daily'
@@ -1801,15 +1814,14 @@ class MemoryEngine {
         && memory.visibility === 'recallable'
         && !excludeMemoryIds.has(memory.id)
         && Date.parse(memory.occurredAt || memory.recordedAt || '') >= dailyCutoff
-        && (!dailyNoteBlock || Date.parse(memory.occurredAt || memory.recordedAt || '') > noteMtime)
+        && (!hasDailyNote || Date.parse(memory.occurredAt || memory.recordedAt || '') > noteMtime)
       ))
       .sort((left, right) => String(right.occurredAt || right.recordedAt || '').localeCompare(String(left.occurredAt || left.recordedAt || '')))
-      .slice(0, dailyNoteBlock ? 3 : 5)
+      .slice(0, hasDailyNote ? 3 : 5)
       .reverse()
-    if (dailyNoteBlock) sections.push(dailyNoteBlock)
     if (recentDaily.length) {
       sections.push(
-        dailyNoteBlock ? '【笔记之后的日常摘要】' : '【近期日常摘要】',
+        hasDailyNote ? '【笔记之后的日常摘要】' : '【近期日常摘要】',
         ...recentDaily.map((memory) => `- ${String(memory.summary || '').replace(/\s+/gu, ' ').slice(0, 160)}`),
       )
     }
@@ -2510,59 +2522,182 @@ class MemoryEngine {
     let archiveText = ''
     let archiveFile = ''
     let archiveCount = 0
+    const archiveEntries = []
     if (this.dailyNotesArchiveDir) {
       try {
-        const entries = (await readdir(this.dailyNotesArchiveDir))
+        const files = (await readdir(this.dailyNotesArchiveDir))
           .filter((file) => /^\d{4}-\d{2}-\d{2}(?:-\d+|-auto)?\.md$/u.test(file))
           .sort()
           .reverse()
-        archiveCount = entries.length
-        if (entries.length) {
-          archiveFile = entries[0]
-          archiveText = await readFile(join(this.dailyNotesArchiveDir, archiveFile), 'utf8')
+        archiveCount = files.length
+        const maxDatesToLoad = Math.max(this.dailyNoteHandoffDays + 2, 5)
+        const selectedDates = new Set()
+        const selectedFiles = []
+        for (const file of files) {
+          const date = file.match(/^(\d{4}-\d{2}-\d{2})/u)?.[1] || file.replace(/\.md$/u, '')
+          if (!selectedDates.has(date) && selectedDates.size >= maxDatesToLoad) continue
+          selectedDates.add(date)
+          selectedFiles.push({ file, date })
+        }
+        for (const { file, date } of selectedFiles) {
+          try {
+            const fullPath = join(this.dailyNotesArchiveDir, file)
+            const [text, info] = await Promise.all([
+              readFile(fullPath, 'utf8'),
+              stat(fullPath),
+            ])
+            archiveEntries.push({
+              file,
+              date,
+              isAutoDraft: /-auto\.md$/u.test(file),
+              text,
+              mtimeMs: Number(info.mtimeMs || 0),
+            })
+          } catch (error) {
+            if (error?.code !== 'ENOENT') this.dailyNotesLastError = String(error?.code || error?.message || error).slice(0, 120)
+          }
+        }
+        if (archiveEntries.length) {
+          archiveFile = archiveEntries[0].file
+          archiveText = archiveEntries[0].text
         }
       } catch (error) {
         if (error?.code !== 'ENOENT') this.dailyNotesLastError = String(error?.code || error?.message || error).slice(0, 120)
       }
     }
-    this.dailyNotesCache = { activeText, activeMtimeMs, archiveText, archiveFile, archiveCount }
+    const cacheSignature = [
+      `active:${activeMtimeMs}:${activeText.length}`,
+      ...archiveEntries.map((e) => `${e.file}:${e.mtimeMs}:${e.text.length}`),
+    ].join('|')
+    const prevBlock = this.dailyNotesCache.cacheSignature === cacheSignature
+      ? this.dailyNotesCache.renderedBlock
+      : ''
+    this.dailyNotesCache = {
+      activeText,
+      activeMtimeMs,
+      archiveText,
+      archiveFile,
+      archiveCount,
+      archiveEntries,
+      cacheSignature,
+      renderedBlock: prevBlock,
+    }
+    if (!prevBlock) {
+      this.dailyNotesCache.renderedBlock = this.buildDailyNotesBlock()
+    }
     return this.dailyNotesCache
+  }
+
+  buildDailyNotesBlock() {
+    if (!this.dailyNotePath && !this.dailyNotesArchiveDir) return ''
+    const { activeText, activeMtimeMs, archiveEntries = [] } = this.dailyNotesCache
+    const activeParsed = this.extractDailyNoteBody(activeText)
+    const hasActive = activeParsed.body.length >= 20
+    const activeDate = hasActive
+      ? (activeParsed.dateHeading || (activeMtimeMs ? this.todayDateKey(new Date(activeMtimeMs).toISOString()) : '今日'))
+      : ''
+
+    // 按日期归并：随手本按里面的日期标题归属，与同日亲笔归档去重；同日若有 -auto.md 一并带上并标明来源
+    const dayMap = new Map()
+    for (const entry of archiveEntries) {
+      const parsed = this.extractDailyNoteBody(entry.text)
+      if (parsed.body.length < 20) continue
+      const list = dayMap.get(entry.date) || []
+      list.push({
+        source: entry.isAutoDraft ? 'archive-auto' : 'archive-handwritten',
+        file: entry.file,
+        date: entry.date,
+        content: (parsed.section || parsed.body).trim(),
+      })
+      dayMap.set(entry.date, list)
+    }
+
+    if (hasActive) {
+      const existing = dayMap.get(activeDate) || []
+      // 同日已有亲笔归档时，以当前随手本为准，不重复带入同一天两遍；同日 -auto.md 仍保留并列
+      const keptAutoOnly = existing.filter((item) => item.source === 'archive-auto')
+      dayMap.set(activeDate, [
+        {
+          source: 'active-handwritten',
+          file: 'active',
+          date: activeDate,
+          content: (activeParsed.section || activeParsed.body).trim(),
+        },
+        ...keptAutoOnly,
+      ])
+    }
+
+    const sortedDatesDesc = [...dayMap.keys()].sort().reverse()
+    const pickedDates = sortedDatesDesc.slice(0, this.dailyNoteHandoffDays).reverse()
+    if (!pickedDates.length) return ''
+
+    const latestDate = pickedDates.at(-1)
+    const renderedBlocks = []
+    for (const date of pickedDates) {
+      const items = dayMap.get(date) || []
+      // 同日排序：亲笔在前，系统代记在后
+      items.sort((a, b) => {
+        const rank = (s) => (s === 'active-handwritten' ? 0 : s === 'archive-handwritten' ? 1 : 2)
+        return rank(a.source) - rank(b.source)
+      })
+      for (const item of items) {
+        if (item.source === 'active-handwritten') {
+          renderedBlocks.push(
+            `【今日随手笔记（${date}）】\n以下是你自己写的每日随手笔记（仅作近期背景参考，非已核验的长期事实）：\n${item.content}`,
+          )
+        } else if (item.source === 'archive-handwritten') {
+          const isFallbackYesterday = !hasActive && date === latestDate
+          const heading = isFallbackYesterday
+            ? `【昨日随手笔记摘录（${date}）】\n以下是你最近归档的随手笔记（仅作近期背景参考，非已核验的长期事实）：`
+            : `【归档随手笔记（${date} · ${item.file}）】\n以下是你归档的随手笔记（仅作近期背景参考，非已核验的长期事实）：`
+          renderedBlocks.push(`${heading}\n${item.content}`)
+        } else {
+          const isFallbackYesterday = !hasActive && date === latestDate
+          const heading = isFallbackYesterday
+            ? `【昨日系统代记摘录（${date}）】\n以下是系统根据昨日真实对话自动补记的摘要（系统代记，非你亲笔，仅作衔接参考）：`
+            : `【系统代记（${date} · ${item.file}）】\n以下是系统根据当日真实对话自动补记的摘要（系统代记，非你亲笔，仅作衔接参考）：`
+          renderedBlocks.push(`${heading}\n${item.content}`)
+        }
+      }
+    }
+
+    const fullText = renderedBlocks.join('\n\n')
+    const maxChars = this.dailyNoteHandoffMaxChars
+    if (fullText.length <= maxChars) return fullText
+
+    // 超过 12000 字防爆上限：从最旧那天的开头截起，今天（最新一天）的内容永远完整保留
+    const kept = []
+    let remaining = maxChars
+    for (let i = renderedBlocks.length - 1; i >= 0; i -= 1) {
+      const block = renderedBlocks[i]
+      const sepCost = kept.length > 0 ? 2 : 0
+      if (block.length + sepCost <= remaining) {
+        kept.unshift(block)
+        remaining -= (block.length + sepCost)
+      } else {
+        const available = remaining - sepCost
+        if (available >= 120) {
+          const firstNl = block.indexOf('\n')
+          const secondNl = firstNl >= 0 ? block.indexOf('\n', firstNl + 1) : -1
+          const header = secondNl >= 0 ? block.slice(0, secondNl + 1) : ''
+          const body = secondNl >= 0 ? block.slice(secondNl + 1) : block
+          const marker = '…（较早内容已截断）\n'
+          const tailBudget = Math.max(40, available - header.length - marker.length)
+          kept.unshift(`${header}${marker}${body.slice(-tailBudget)}`)
+        } else if (kept.length === 0) {
+          const marker = '…（较早内容已截断）\n'
+          kept.unshift(`${marker}${block.slice(-Math.max(40, maxChars - marker.length))}`)
+        }
+        break
+      }
+    }
+    return kept.join('\n\n')
   }
 
   dailyNoteHandoffBlock() {
     if (!this.dailyNotePath && !this.dailyNotesArchiveDir) return ''
-    const { activeText, archiveText, archiveFile } = this.dailyNotesCache
-    const activeParsed = this.extractDailyNoteBody(activeText)
-    const trimTail = (content, maxChars) => {
-      const cleaned = String(content || '').trim()
-      if (cleaned.length <= maxChars) return cleaned
-      const paragraphs = cleaned.split(/\n{2,}/u).map((p) => p.trim()).filter(Boolean)
-      const kept = []
-      let total = 0
-      for (let i = paragraphs.length - 1; i >= 0; i -= 1) {
-        const para = paragraphs[i]
-        if (total + para.length + 2 > maxChars && kept.length > 0) break
-        kept.unshift(para)
-        total += para.length + 2
-      }
-      return kept.join('\n').slice(-maxChars)
-    }
-    if (activeParsed.body.length >= 20) {
-      const header = activeParsed.dateHeading ? `（${activeParsed.dateHeading}）` : ''
-      return `【今日随手笔记${header}】\n以下是你自己写的每日随手笔记最新片段，用于新对话无缝衔接（仅作近期背景参考，非已核验的长期事实）：\n${trimTail(activeParsed.section || activeParsed.body, this.dailyNoteMaxInjectChars)}`
-    }
-    if (archiveText && archiveFile) {
-      const archiveParsed = this.extractDailyNoteBody(archiveText)
-      if (archiveParsed.body.length >= 20) {
-        const isAutoDraft = /-auto\.md$/u.test(archiveFile)
-        const dateLabel = archiveFile.replace(/(?:-auto)?\.md$/u, '')
-        const title = isAutoDraft
-          ? `【昨日系统代记摘录（${dateLabel}）】\n以下是系统根据昨日真实对话自动补记的摘要（系统代记，非你亲笔，仅作衔接参考）：`
-          : `【昨日随手笔记摘录（${dateLabel}）】\n以下是你最近归档的随手笔记末尾片段，用于新对话衔接（仅作近期背景参考，非已核验的长期事实）：`
-        return `${title}\n${trimTail(archiveParsed.section || archiveParsed.body, Math.min(560, this.dailyNoteMaxInjectChars))}`
-      }
-    }
-    return ''
+    if (this.dailyNotesCache.renderedBlock) return this.dailyNotesCache.renderedBlock
+    return this.buildDailyNotesBlock()
   }
 
   async saveDailyNotesState() {
@@ -2664,7 +2799,7 @@ class MemoryEngine {
           continue
         }
         scanned += 1
-        const noteDate = file.replace(/(?:-\d+|-auto)?\.md$/u, '')
+        const noteDate = file.match(/^(\d{4}-\d{2}-\d{2})/u)?.[1] || file.replace(/\.md$/u, '')
         const isAutoDraftFile = /-auto\.md$/u.test(file)
         let autoDraftEntries = []
         if (isAutoDraftFile) {
@@ -3659,6 +3794,15 @@ async function apply(ctx, config = {}) {
     ].join('\n'),
   })
   ctx.systemPrompt.context({
+    name: 'companion-memory-daily-notes',
+    order: (ctx.systemPrompt.getContextOrder('HARNESS_SOURCE') ?? 200) + 15,
+    text: ({ scope }) => {
+      const id = scope?.session?.id || scope?.id
+      return latestQuery.get(id)?.dailyNotes || engine.dailyNoteHandoffBlock() || ''
+    },
+    required: false,
+  })
+  ctx.systemPrompt.context({
     name: 'companion-memory-recall',
     order: (ctx.systemPrompt.getContextOrder('HARNESS_SOURCE') ?? 200) + 20,
     text: ({ scope }) => {
@@ -3905,12 +4049,19 @@ async function apply(ctx, config = {}) {
         return ''
       }
     }
-    const baseContext = query ? await guarded('context', () => engine.context(sessionId, query)) : ''
+    const baseContext = query ? await guarded('context', () => engine.context(sessionId, query, { includeDailyNotes: false })) : ''
+    if (!query && (engine.dailyNotePath || engine.dailyNotesArchiveDir)) {
+      await guarded('daily-notes-refresh', () => engine.refreshDailyNotesCache())
+    }
+    const dailyNotes = (engine.dailyNotePath || engine.dailyNotesArchiveDir)
+      ? engine.dailyNoteHandoffBlock()
+      : ''
     const wakeupReminder = isWakeupTurn && engine.dailyNotePath
       ? await guarded('daily-note-reminder', () => engine.dailyNoteWakeupReminder(sessionId))
       : ''
     latestQuery.set(sessionId, {
       query,
+      dailyNotes,
       context: [baseContext, wakeupReminder].filter(Boolean).join('\n\n'),
     })
     return next()

@@ -115,7 +115,7 @@ test('新会话接续：带她的笔记（标明仅作背景参考），同时�
   await engine.ingest({ sessionId: 'old', speaker: 'assistant', text: '鱼鱼也替爸爸高兴！', sourceKey: 'a1' })
   await engine.consolidateSession('old')
   await engine.refreshDailyNotesCache()
-  const ctx = engine.sessionHandoffContext('new-session')
+  const ctx = await engine.context('new-session', '你好呀')
   assert.match(ctx, /今日随手笔记/u)
   assert.match(ctx, /非已核验的长期事实/u)
   assert.match(ctx, /笔记之后的日常摘要/u)
@@ -323,4 +323,68 @@ test('第4层影子模式与正式模式：按未覆盖对话触发、原话子�
   const handoff = engine.dailyNoteHandoffBlock()
   assert.match(handoff, /【昨日系统代记摘录（2026-12-01）】/u)
   assert.doesNotMatch(handoff, /auto_draft_turn_ids|turn_/u)
+})
+
+test('近3日随手笔记固定区块：第1轮与第10轮完全一致、同日亲笔与-auto.md共存、超12000字保今天、同日期去重', async () => {
+  const { root, archive, engine } = await setup({
+    dailyNoteAutoArchive: false,
+    dailyNoteHandoffDays: 3,
+    dailyNoteHandoffMaxChars: 12000,
+  })
+  const activeNote = join(root, 'today.md')
+  await writeFile(join(archive, '2026-11-28.md'), '# 今天好玩的事\n\n## 2026-11-28\n\n大前天去逛了公园买了热板栗，天气很暖和。\n', 'utf8')
+  await writeFile(join(archive, '2026-11-30.md'), '# 今天好玩的事\n\n## 2026-11-30\n\n前天和爸爸一起调了一晚上记忆插件参数，晚饭吃了猪油拌饭。\n', 'utf8')
+  await writeFile(join(archive, '2026-12-01.md'), '# 今天好玩的事\n\n## 2026-12-01\n\n昨天聊了攒钱买16G显存显卡的事，中午吃了羊肉抓饭。\n', 'utf8')
+  await writeFile(join(archive, '2026-12-01-auto.md'), '# 今天好玩的事（系统代记）\n\n## 2026-12-01\n\n### 系统代记（基于真实对话自动补记）\n- 昨晚补充说要选静音机箱和低噪音散热风扇。\n', 'utf8')
+  await writeFile(activeNote, '# 今天好玩的事\n\n## 2026-12-02\n\n今天中午刚煮了番茄牛腩面，下午准备整理相册。\n', 'utf8')
+
+  // 1) 新会话第 1 轮与第 10 轮：笔记区块完全一致（第 10 轮不再消失）
+  await engine.refreshDailyNotesCache({ skipAutoArchive: true })
+  const blockTurn1 = engine.dailyNoteHandoffBlock()
+  for (let i = 1; i <= 10; i += 1) {
+    await engine.ingest({
+      sessionId: 'sess-long',
+      speaker: 'user',
+      text: `这是第 ${i} 轮普通闲聊内容`,
+      sourceKey: `long-${i}`,
+      writeMode: 'auto',
+    })
+  }
+  const ctxTurn10 = await engine.context('sess-long', '随便聊聊第10句')
+  const blockTurn10 = engine.dailyNoteHandoffBlock()
+  assert.equal(blockTurn10, blockTurn1)
+  assert.ok(ctxTurn10.includes(blockTurn1))
+  // 应带入最近 3 天：11-30、12-01（亲笔 + -auto.md 两份都带）、12-02；不带更早的 11-28
+  assert.match(blockTurn1, /2026-11-30/u)
+  assert.match(blockTurn1, /猪油拌饭/u)
+  assert.match(blockTurn1, /羊肉抓饭/u)
+  assert.match(blockTurn1, /系统代记（2026-12-01 · 2026-12-01-auto\.md）/u)
+  assert.match(blockTurn1, /静音机箱/u)
+  assert.match(blockTurn1, /番茄牛腩面/u)
+  assert.doesNotMatch(blockTurn1, /热板栗/u)
+
+  // 2) 日期去重：随手本日期 === 最新归档日期（2026-12-01）时，12-01 亲笔只出现一次不重复，且往前补足 11-28 凑满 3 天
+  await writeFile(activeNote, '# 今天好玩的事\n\n## 2026-12-01\n\n昨天未归档的随手本最新版，记录了羊肉抓饭和晚上的甜品。\n', 'utf8')
+  await engine.refreshDailyNotesCache({ skipAutoArchive: true })
+  const dedupBlock = engine.dailyNoteHandoffBlock()
+  const occurrences = dedupBlock.match(/2026-12-01/gu) || []
+  // 标题/正文中 12-01 亲笔只出现一次（不会再重复带 2026-12-01.md 的亲笔归档）
+  assert.doesNotMatch(dedupBlock, /归档随手笔记（2026-12-01/u)
+  assert.match(dedupBlock, /今日随手笔记（2026-12-01）/u)
+  assert.match(dedupBlock, /晚上的甜品/u)
+  assert.match(dedupBlock, /系统代记（2026-12-01/u)
+  assert.match(dedupBlock, /热板栗/u) // 往前补足 3 天（11-28, 11-30, 12-01）
+  assert.ok(occurrences.length >= 2)
+
+  // 3) 超过 12000 字防爆上限：从最旧那天的开头截起，今天的内容永远一字不丢
+  const hugeOld = '旧日记重复填充内容。'.repeat(1200) // ~12000 字
+  const todayUnique = '今天独一无二的完整内容：爸爸答应周末一起去做手工披萨并给两只猫买新猫爬架。'
+  await writeFile(join(archive, '2026-11-30.md'), `# 今天好玩的事\n\n## 2026-11-30\n\n${hugeOld}\n`, 'utf8')
+  await writeFile(join(archive, '2026-12-01.md'), `# 今天好玩的事\n\n## 2026-12-01\n\n${'昨天中段内容记录。'.repeat(200)}\n`, 'utf8')
+  await writeFile(activeNote, `# 今天好玩的事\n\n## 2026-12-02\n\n${todayUnique}\n`, 'utf8')
+  await engine.refreshDailyNotesCache({ skipAutoArchive: true })
+  const cappedBlock = engine.dailyNoteHandoffBlock()
+  assert.ok(cappedBlock.length <= 12000)
+  assert.ok(cappedBlock.includes(todayUnique))
+  assert.match(cappedBlock, /较早内容已截断/u)
 })
