@@ -1,5 +1,10 @@
 # 更新说明
 
+## 0.1.33 - 2026-12-02
+
+- **代记防脑补护栏（`draftSummarySupported` + `quote` 最小长度）**：自动代记生成时新增对 `summary` 本身的词面支撑校验（至少一半内容词需在真实对话中出现，且数字/外文词不可凭空出现），同时要求 `quote` 至少 4 字（除非即整句原话），扫描 `-auto.md` 旁路硬核对要求 `quote` 至少 6 字，堵死单字/短词蒙混过关。
+- **自动归档防并发覆盖护栏**：`autoArchiveDailyNoteIfNeeded` 在读取随手本前与清空重写前比对 `mtimeMs`，若归档期间文件被追加更新则跳过清空并记录 `daily-note-auto-archive-skipped`，避免吞掉刚写入内容；新增 `tests/auto-draft-hardening.test.mjs`（全量 156/156 通过）。
+
 ## 0.1.32 - 2026-12-02
 
 - **归档候选原话核对与来源标注**：`scanArchivedDailyNotes` 新增在当天及前后 1 天（±1 天，兼容跨午夜聊天）真实用户原话中做词面重合度核对（`≥ 0.4`）；核对到的自动挂上 `sourceTurnIds` / `verifiedTurnIds` 并设 `authority: 'user'`，未核对到的在 `promotionReason` 标明「【未在当天原话里核对到，仅出自她的笔记】」并设 `authority: 'assistant'`。

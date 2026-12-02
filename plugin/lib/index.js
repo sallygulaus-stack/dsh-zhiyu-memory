@@ -1937,6 +1937,12 @@ class MemoryEngine {
       return { dryRun, archived: false, wouldArchive: false, reason: 'disabled', today, actions: [], keptDates: [] }
     }
     const run = async () => {
+      let mtimeBeforeRead = 0
+      try {
+        mtimeBeforeRead = Number((await stat(this.dailyNotePath)).mtimeMs || 0)
+      } catch {
+        mtimeBeforeRead = 0
+      }
       let rawText = ''
       try {
         rawText = await readFile(this.dailyNotePath, 'utf8')
@@ -2086,6 +2092,28 @@ class MemoryEngine {
         }
       }
       const backupFile = await this.backupDailyNoteSnapshot(rawText, at)
+      let mtimeBeforeSwap = mtimeBeforeRead
+      try {
+        mtimeBeforeSwap = Number((await stat(this.dailyNotePath)).mtimeMs || 0)
+      } catch {
+        mtimeBeforeSwap = mtimeBeforeRead
+      }
+      if (mtimeBeforeRead && mtimeBeforeSwap !== mtimeBeforeRead) {
+        // 归档期间随手本被追加过：不清空，下次再来，免得吞掉刚写进去的内容
+        const skipped = { at, type: 'daily-note-auto-archive-skipped', reason: 'changed-during-archive', backupFile }
+        this.events.push(skipped)
+        await this.append('events.jsonl', skipped)
+        return {
+          dryRun: false,
+          archived: false,
+          wouldArchive: true,
+          reason: 'changed-during-archive',
+          today,
+          actions: publicActions,
+          keptDates: keepSections.map((s) => s.date),
+          backupFile,
+        }
+      }
       await this.atomicWriteText(this.dailyNotePath, newActiveContent)
       await this.saveDailyNotesState()
 
@@ -2203,6 +2231,15 @@ class MemoryEngine {
     this.events.push(event)
     await this.append('events.jsonl', event)
     return { ok: true, path: this.dailyNotePath, date: today, time: hhmm, appendedChars: cleaned.length }
+  }
+
+  draftSummarySupported(summary, sourceText) {
+    const summaryTokens = [...segmentTokens(summary)]
+    if (!summaryTokens.length) return false
+    const sourceTokens = segmentTokens(sourceText)
+    const unsupported = summaryTokens.filter((token) => !sourceTokens.has(token) && !sourceText.includes(token))
+    if (unsupported.some((token) => /[\d\p{Script=Latin}]/u.test(token))) return false
+    return unsupported.length / summaryTokens.length <= 0.5
   }
 
   async generateAutoDailyNoteDraftsIfNeeded({ at = now(), mode = this.dailyNoteAutoDraftMode } = {}) {
@@ -2335,6 +2372,16 @@ class MemoryEngine {
             .map((id) => turnById.get(id))
             .find((turn) => turn && (turn.text.includes(quote) || normalize(turn.text).includes(normalize(quote))))
           if (!matchedTurn) {
+            rejected += 1
+            continue
+          }
+          // quote 太短（如「的」「显卡」）几乎任何原话都能命中，等于没核对；除非它就是整句原话
+          if ([...quote].length < 4 && normalize(matchedTurn.text) !== normalize(quote)) {
+            rejected += 1
+            continue
+          }
+          // 真正要写进笔记的是 summary：它的内容词必须能在这段真实对话里找到，数字/外文词一个都不能凭空出现
+          if (!this.draftSummarySupported(summary, sampleTurns.map((t) => t.text).join('\n'))) {
             rejected += 1
             continue
           }
@@ -2690,7 +2737,7 @@ class MemoryEngine {
           // 2) 否则到当天及前后 1 天（兼容跨午夜聊天）的用户原话里做词面核对
           let verifiedAgainstTurns = false
           let verifiedTurnIds = []
-          if (isAutoDraftFile && autoDraftEntries.length) {
+          if (isAutoDraftFile && autoDraftEntries.length && [...quote].length >= 6) {
             const normQuote = normalize(quote)
             const matchedEntry = autoDraftEntries.find((entry) => (
               entry.summary.includes(quote)
