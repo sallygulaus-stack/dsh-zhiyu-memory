@@ -1,5 +1,16 @@
 # 更新说明
 
+## 2.0.0 - 2026-12-05
+
+> 架构大版本升级（Breaking Change）：从 v1 JSON 文件架构全面重构为 Node.js 24 原生 `node:sqlite`（WAL）三层记忆系统；旧版 `v0.1.34` 完整留档于 `legacy-v1` 分支。
+
+- **SQLite/WAL 三层记忆与缓存友好注入**：常驻核心（35 条 / 1500 字）、72 小时会话冻结随手笔记、远期情景单轮 `request-tail` 尾插召回（4 条 / 600 字），不修改历史消息、保护 Prompt Cache 命中率。
+- **1024 维语义召回 + 多维重排 + 防误召回门禁**：接入 `Qwen/Qwen3-Embedding-8B`（1024 维）与离线词法兜底，支持 `0.78` 主相似度权重、北京时间显式日期/时段加权、具体实词微加权、同日 6 小时与稀有标签双通道 1-Hop、多轮指代追问锚定以及灰区负样本防误召回门禁。
+- **前两轮对话收尾接续（Session Handoff）**：新会话第 1、2 轮尾插上一场最后 10 句收尾记录（带明确来源标签与 `[HH:mm]` 时间戳，48 小时过期），第 3 轮自动退场。
+- **冷热分离后台双通道提炼 + 向量查重合并**：主通道官方 `deepseek-flash`（自动关思考，`max_tokens=8192`）+ 独立兜底通道（如 `gemini-3.5-flash-lite`），支持接口报错/超时/异常 `finish_reason`/非法 JSON/长日记 `rawItems===0` 或 `accepted===0` 自动兜底、入库前 Top 3 向量查重合并（`ADD / UPDATE / SKIP`）、北京时间时段还原、防游标误标与 `cli.mjs redigest` 重跑工具。
+- **3D WebGL 记忆星海控制台**：零前端外部依赖，挂载 `/companion-memory/console` 与 `/companion-memory/starmap`（DSH `connection` 鉴权），支持 3D 螺旋星云、标签星团、北京时间日期显示、随手笔记溯源与升降星管理。
+- **离线迁移与工具链**：`cli.mjs` 提供 `migrate`（v1→v2 隔离迁移）、`reembed`（可续跑向量重算）、`redigest`（重置消化标记）与 `preview`（本地星图预览）。
+
 ## 0.1.34 - 2026-12-02
 
 - **近 3 日随手笔记全量固定注入（独立 `system` 段区块）**：将随手笔记拆出 `sessionHandoffContext`，作为独立上下文块 `companion-memory-daily-notes`（`order = HARNESS_SOURCE + 15`）落在请求 `system` 段且位于每轮变动检索块之前；整场会话全程保留不再在第 7 轮消失，按 `activeMtimeMs` 与归档列表签名缓存，内容与位置稳定，可吃到前缀缓存；常规自动检索仍独立遵守 800/2200 字预算。

@@ -1,17 +1,36 @@
-# Local records, private integration probes, and the legacy file: package.
+# Local workspace docs & personal records
 /说明.md
 /*-20*.md
-/plugin/说明.md
-/plugin/package.json
-/plugin/cordis.patch.yml
-/src/mechanism-probes.mjs
-/src/native-candidate-probes.mjs
+/plugin/
+/src/
+_备份区/
+_临时/
 
-node_modules/
-.env*
+# Secrets & private runtime configs (NEVER commit)
+private-config.json
+*.private.json
+.env
+.env.*
+
+# SQLite databases & memory stores
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
 .dsh/
 .companion-memory/
 companion-memory/
-*.jsonl
+companion-memory-v2/
+
+# Logs, sandbox test reports & archives
 *.log
+*.jsonl
 *.tgz
+*.zip
+e2e-report.json
+replay-report.json
+*report*.json
+node_modules/

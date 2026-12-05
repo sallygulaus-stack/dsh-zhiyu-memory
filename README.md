@@ -1,125 +1,74 @@
-# 知鱼记忆（`dsh-zhiyu-memory`）
+# dsh-zhiyu-memory (v2.0.0)
 
-> 给 DeepSeek Harness（DSH）的陪伴型长期记忆插件。
-> **她记得住你说过的话，记得清是哪一句，也知道什么该留一辈子、什么过一周就该淡掉。**
+DeepSeek Harness（DSH）长期伴生记忆系统 v2。基于 Node.js 24 原生 `node:sqlite`（WAL 模式），实现零外部原生依赖的三层记忆架构、1024 维语义召回、前两轮对话收尾接续、3D WebGL 记忆星海控制台以及冷热分离的后台双通道自动提炼。
 
-「知鱼」是她的名字。
-
----
-
-## 为什么做这个插件
-
-很多「AI 长期记忆」把对话丢进向量库里，靠模型随手总结几句印象就当成事实。用久了通常会遇到四个问题：
-
-1. **越记越乱**：昨天随口一句寒暄和重要约定混在一起，几个月后记忆库堆满流水账。
-2. **没法核对**：只剩一句模糊摘要，想查当初到底怎么说的，翻不到原话。
-3. **误召回越滚越大**：偶尔猜错一次，反而被当成“回忆过”不断强化，最后越编越真。
-4. **部署太重**：为了给一个陪伴型 AI 记事，还得额外搭向量数据库、图数据库和常驻服务。
-
-**知鱼记忆换了一套更克制的做法**：不引入任何外部数据库，全部存在本地可读的文本文件里；把「长期珍藏」和「日常短期」彻底分开，并让每一条记忆都挂着可核验的原话证据。
-
----
+> 旧版（`v0.1.34` JSON 架构）已完整保留在 `legacy-v1` 分支及 `v0.1.34` Tag，便于历史对照与迁移。
 
 ## 核心特性
 
-### 1. 长期层 + 日常层，两套节奏
-- **长期记忆（`durable`）**：关系、偏好、重要事实、承诺与纪念日，只由 AI 通过 `remember` 明确写入。不会因为自动录入被杂音污染，也不会被低优先级整理静默覆盖。
-- **日常记忆（`daily`）**：普通聊天不靠正则硬剪碎句，而是保留完整原始回合，按增量对话段由宿主轻量模型自动整理成一句人话摘要，约 7 天自然淡出，免去日常人工维护。
+### 1. 三层记忆架构（Prompt Cache 友好）
+- **常驻核心层（Core）**：最多 35 条 / 1500 字，稳定注入系统提示词，不随单轮聊天频繁抖动，保护大模型 Prompt Cache 命中率。
+- **72 小时滚动笔记层（Daily Notes）**：按会话冻结快照，自动归档封箱，支持 `daily_note_append` 工具追加。
+- **远期情景层（Episodic）**：单轮通过 DSH `request-tail` 尾插通道动态召回（最多 4 条 / 600 字），不修改历史消息、不击穿前缀缓存。
 
-### 2. 每条记忆都钉着原话与连续旁证
-- **原话证据（`evidence` + `evidenceRefs`）**：记录来源回合 ID、原文片段与内容哈希。总结是给人看的，原话是用来核对的。
-- **连续对话旁证（`context`）**：主动 `recall` 时，以来源回合为锚点，按时间窗口、主题与真实对话顺序返回最小连续片段作为背景旁证，不把内部总结或无关话题拼进来。
+### 2. 语义召回 + 多维重排 + 防误召回门禁
+- 支持 `Qwen/Qwen3-Embedding-8B`（1024 维 MRL 截断）向量检索与离线词法兜底。
+- **多维重排**：语义相似度主权重（`0.78`）+ 鲜活度 + 重要度 + 情绪强度 + **北京时间显式日期/时段加权** + **具体实词微加权**。
+- **双通道 1-Hop 联想**：支持稀有主题标签 1-Hop 与**同日邻近 6 小时 1-Hop**，并在多轮追问（「那天 / 当时 / 后来」）时自动锚定上一轮日期进行重排。
+- **灰区负样本门禁**：在低置信灰区要求命中日期或具体实词/标签交集，大幅降低日常闲聊与虚构事件的误召回。
 
-### 3. 会自然淡忘，也绝不因误召回变牢
-- **分类半衰期**：纪念日（一年）、关系（半年）、偏好（三个月）、承诺（两个月）、事实（45 天）、事件（21 天）、情绪（14 天），按类别自然衰减，而不是粗暴截断。
-- **确认才强化**：单纯检索命中或自动注入**不会**刷新强化锚点；只有用户再次明确陈述或确认时才重新激活。
-- **自动按需注入**：每轮对话自动检索相关记忆并带入上下文（包含跨会话的近期接话窗口），不依赖模型每次都记得手动调工具。
+### 3. 前两轮对话收尾接续（Session Handoff）
+- 新会话仅在第 1、2 轮通过 `request-tail` 尾插附带上一场对话最后 10 句收尾记录（带明确来源标签与 `[HH:mm]` 时间戳，48 小时过期），第 3 轮自动退场，兼顾连续性与零缓存击穿。
 
-### 4. 可见、可改、可分级删除
-- **内置观察面板**：DSH 页面右下角提供悬浮入口，也可直接访问 `/companion-memory/console`，按分类与保留层浏览、搜索、查看每条记忆的原话、旁证、鲜活度与模型调用成本估算。
-- **四档删除控制**：
-  - `soft-delete`：软删除，停止召回，默认在列表中隐藏，随时可 `restore` 恢复；
-  - `recall-block`：保留记录但阻断召回；
-  - `export-exclude`：可正常召回，但不进入新导出的归档；
-  - `purge`：清除记忆条目本身（原始 `turns.jsonl`、已有归档与备份仍保留）。
+### 4. 冷热分离后台自动提炼（主备双通道 + 向量查重合并）
+- **完全异步解耦**：不打扰主对话，支持静默 15 分钟 / 满 12 轮触发对话观察，以及每日凌晨 04:00 自动消化 48 小时前封箱随手笔记。
+- **独立主备通道**：支持在 `private-config.json` 中独立配置 `background`（推荐官方 `deepseek-flash`，自动关闭思考模式，`max_tokens=8192`）与 `backgroundFallback`（如 `gemini-3.5-flash-lite`），主通道遇接口报错、超时、`finish_reason` 异常、非法 JSON 或长日记 `rawItems===0` / `accepted===0` 时自动切兜底并记录诊断。
+- **入库前向量查重与合并（`ADD / UPDATE / SKIP`）**：比对 Top 3 高相似现役记忆，杜绝重复卡片与新旧冲突；防游标误标保护确保异常日记不会被静默跳过。
+- **北京时间时段还原**：自动解析笔记时间戳或中文钟点，正文统一规范为 `MM-DD 时段`，保留具体实体与关键短原话。
 
-### 5. 零重依赖，数据完全归你
-- 纯 Node.js（≥ 22），无向量库、无图数据库、无额外常驻进程。
-- 所有数据落在本地一个目录（`memories.json`、`turns.jsonl`、`sessions.jsonl`、`events.jsonl`、`metrics.jsonl`），看得懂、好备份、随时可整体迁走。
+### 5. 3D WebGL 记忆星海控制台
+- 零前端外部依赖，挂载于 DSH `webServer`（`/companion-memory/console` 与 `/companion-memory/starmap`，受 DSH `connection` 鉴权保护）。
+- 支持 3D 螺旋星云交互、标签星团筛选、北京时间日期显示、当日随手笔记溯源以及升常驻 / 降回星海 / 标签编辑 / 30 天防复活屏蔽。
 
----
+## 环境要求
 
-## 快速安装
+- **Node.js >= 24**（使用内置 `node:sqlite`）
+- DeepSeek Harness（DSH）运行时
 
-### 方式一：通过 DSH 插件索引安装（推荐）
+## 快速配置
 
-在 DSH 的「插件 → 实验性插件」中启用自定义插件索引，添加以下地址后搜索 `dsh-zhiyu-memory` 安装：
+1. 复制 `private-config.example.json` 为独立路径（例如 `~/.dsh/companion-memory-v2/private-config.json`），设置权限 `chmod 600` 并填入自己的 API Key：
+   - `embedding`：硅基流动 `Qwen/Qwen3-Embedding-8B`（1024 维，也支持 `SILICONFLOW_API_KEY` 环境变量）
+   - `background`：后台提炼主通道（推荐 DeepSeek 官方 `https://api.deepseek.com/v1` + `deepseek-flash`）
+   - `backgroundFallback`：独立兜底通道（也支持环境变量 `DSH_MEMORY_FALLBACK_BASE_URL`、`DSH_MEMORY_FALLBACK_API_KEY`、`DSH_MEMORY_FALLBACK_MODEL`）
+2. 参考 `cordis.patch.yml` 在 DSH profile 中启用 `dsh-zhiyu-memory`（请先禁用 v1，切勿两版同开）。
 
-```text
-https://raw.githubusercontent.com/sallygulaus-stack/dsh-zhiyu-memory/main/market-index.json
-```
-
-### 方式二：命令行安装
+## 常用 CLI 命令
 
 ```bash
-dsh plugin --profile web add 'git+https://github.com/sallygulaus-stack/dsh-zhiyu-memory.git#main'
+# 从 v1 旧库只读副本离线迁移（先预演再落盘）
+node cli.mjs migrate --legacy <legacy-backup-dir> --dry-run --show-candidates
+node cli.mjs migrate --legacy <legacy-backup-dir> --db <target/memory.db> --anchors <anchors.json>
+
+# 离线重算全部远期记忆向量（可续跑）
+node cli.mjs reembed --db <target/memory.db> --config <private-config.json>
+
+# 重置指定日期或空产出的日记消化标记（需在离线副本上执行，不删旧记忆）
+node cli.mjs redigest --db <offline-copy.db> --date 2026-12-01
+node cli.mjs redigest --db <offline-copy.db> --reset-empty
+
+# 本地预览 3D 记忆星海
+node cli.mjs preview --db <memory.db> --port 46888
 ```
 
-安装完成后重启 DSH 即可生效。
-
-### 数据目录配置
-
-记忆库默认保存在 `$DSH_HOME/companion-memory`。如需指定目录，可在对应 profile 的 `cordis.patch.yml` 中覆盖 `companion-memory` 的 `root` 字段（迁移路径时请连同旧数据目录一起移动）。
-
----
-
-## 一条记忆的数据结构
-
-```json
-{
-  "id": "memory_example",
-  "kind": "event",
-  "subcategory": "milestone",
-  "retentionClass": "durable",
-  "summary": "2026-11-25 早上一起看完了发射直播，这是搬到新家后第一次一起看发射。",
-  "evidence": "今天早上我们一起看了发射直播。",
-  "sourceTurnIds": ["turn_86d71398"],
-  "evidenceRefs": [
-    {
-      "turnId": "turn_86d71398",
-      "start": 0,
-      "end": 16,
-      "quote": "今天早上我们一起看了发射直播。"
-    }
-  ],
-  "occurredAt": "2026-11-25T00:18:00.000Z",
-  "recordedAt": "2026-11-25T00:21:00.000Z"
-}
-```
-
----
-
-## 边界说明
-
-- **删除不是擦盘**：删除只作用于记忆条目与召回可见性，原始对话回合、已有归档和外部备份不会被物理擦除。
-- **不包含自动云同步或替你备份**：数据完全留在本地磁盘，重要变更前请自行备份数据目录。
-- **更新日志**：各版本改动与发布记录请直接查看 [GitHub Releases](https://github.com/sallygulaus-stack/dsh-zhiyu-memory/releases) 与 [CHANGELOG.md](./CHANGELOG.md)。
-
----
-
-## 开发与测试
-
-需要 Node.js 22+：
+## 运行测试
 
 ```bash
 npm test
+# 指定 DSH 运行时路径可额外执行真实 LlmRuntime 契约测试：
+DSH_CONTRACT_ROOT=/path/to/@deepseek-ai npm test
 ```
 
-- `plugin/lib/index.js`：DSH 插件主入口与记忆引擎
-- `plugin/lib/console.js`：内置只读记忆观察面板
-- `src/`：参考内核、归档校验与迁移工具
-- `tests/`：单元与集成回归测试
-
-## 许可证
+## License
 
 MIT

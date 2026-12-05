@@ -1,7 +1,16 @@
+# Install this bundle only in a profile with v1 disabled.
+# Adjust paths and timezone to match your DSH deployment.
 - insert:
     - id: companion-memory
       name: dsh-zhiyu-memory
       config:
-        maxRecall: 6
-        dailyWriteBudget: 24
-        llmEveryTurns: 8
+        # root: ~/.dsh/companion-memory-v2
+        # privateConfigPath: /path/to/private-config.json
+        # dailyNotePath: /path/to/daily-note.md
+        # dailyNotesArchiveDir: /path/to/daily-notes-archive
+        dailyNoteAutoArchive: true
+        enableDailyNoteAppendTool: true
+        backgroundEnabled: true
+        sessionHandoff: true
+        sessionHandoffTurns: 2
+        timezone: Asia/Shanghai
