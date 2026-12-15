@@ -8,6 +8,9 @@
         # privateConfigPath: /path/to/private-config.json
         # dailyNotePath: /path/to/daily-note.md
         # dailyNotesArchiveDir: /path/to/daily-notes-archive
+        # sessionBinding:
+        #   file: /path/to/bridge/sessions.json
+        #   key: private:owner_id
         dailyNoteAutoArchive: true
         enableDailyNoteAppendTool: true
         backgroundEnabled: true

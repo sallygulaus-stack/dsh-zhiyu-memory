@@ -1,6 +1,6 @@
 {
   "name": "dsh-zhiyu-memory",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "private": true,
   "type": "module",
   "description": "DeepSeek Harness 长期伴生记忆系统 v2：SQLite/WAL 三层记忆、1024 维语义召回与同日 1-Hop、前两轮对话收尾接续、3D WebGL 记忆星海与独立双通道后台提炼。",

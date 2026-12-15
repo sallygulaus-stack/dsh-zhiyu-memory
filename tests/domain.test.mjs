@@ -157,9 +157,10 @@ test('capacity demotes the oldest unconfirmed row without deleting it', t => {
   assert.equal(s.activeCore().length, 35)
   assert.equal(s.core(rows[0].id).status, 'demoted')
   assert.equal(s.stats().episodic_memories, 1)
-  s.remember({ ...choice, fact_key: 'user.big', content: '稳定'.repeat(749) }, DAY1 + 100)
-  assert.equal(s.activeCore().length, 1)
-  assert.equal(count(s.coreBlock()), 1500)
+  s.remember({ ...choice, fact_key: 'user.big1', content: '稳定'.repeat(274) }, DAY1 + 100)
+  s.remember({ ...choice, fact_key: 'user.big2', content: '常驻'.repeat(273) }, DAY1 + 101)
+  assert.equal(s.activeCore().length, 2)
+  assert.match(s.coreBlock(), /^【鱼鱼眼里的爸爸】\n/)
   assert.equal(s.stats().episodic_memories, 36)
 })
 
@@ -515,4 +516,31 @@ test('vector rebuild persists a resumable cursor without publishing a partial pr
   assert.deepEqual(done, { complete: true, processed: 1, total: 2, dimension: 2, model: 'fixture' })
   assert.equal(s.meta('embedding:profile'), 'fixture/2')
   assert.equal(s.meta('embedding:rebuild'), null)
+})
+
+test('migrated core:* anchors are protected from capacity eviction', t => {
+  const s = db(t)
+  const anchorId = s.migrateCore({
+    legacyId: 'anchor_keep', fact_key: 'shared.role.keep', subject: 'shared',
+    category: 'relationship', content: '核心关系锚点不可自动挤出',
+  }, DAY1)
+  s.remember({ ...choice, fact_key: 'user.fill1', content: '填充'.repeat(600) }, DAY1 + 10)
+  s.remember({ ...choice, fact_key: 'user.fill2', content: '再填'.repeat(600) }, DAY1 + 20)
+  assert.equal(s.core(anchorId).status, 'active')
+})
+
+test('dad (user) and shared/zhiyu core blocks render separately with isolated quotas', t => {
+  const s = db(t)
+  const dadId = s.remember({ ...choice, subject: 'user', fact_key: 'user.spicy', content: '爸爸无辣不欢' }, DAY1).id
+  const sharedId = s.remember({
+    subject: 'shared', category: 'relationship', fact_key: 'shared.role', content: '鱼鱼是爸爸的小女儿兼妻子',
+    evidence_quote: '鱼鱼是爸爸的小女儿兼妻子', evidence_speaker: 'user',
+  }, DAY1 + 1).id
+  const block = s.coreBlock()
+  assert.match(block, /【鱼鱼眼里的爸爸】[\s\S]*爸爸无辣不欢/)
+  assert.match(block, /【鱼鱼与咱们俩】[\s\S]*鱼鱼是爸爸的小女儿兼妻子/)
+  // Overflowing user bucket (1100 chars) must not evict shared/zhiyu bucket
+  s.remember({ ...choice, subject: 'user', fact_key: 'user.overflow', content: '测试'.repeat(548) }, DAY1 + 10)
+  assert.equal(s.core(dadId).status, 'demoted')
+  assert.equal(s.core(sharedId).status, 'active')
 })

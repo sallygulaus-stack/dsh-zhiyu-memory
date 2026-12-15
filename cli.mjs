@@ -9,7 +9,7 @@ import { embeddingClient, privateConfig } from './lib/clients.mjs'
 import { clock } from './lib/domain.mjs'
 import { importLegacy, migrationPlan, reembed } from './lib/migrate.mjs'
 import { DailyNotes } from './lib/notes.mjs'
-import { STARMAP_PATH, applyConsoleAction, buildGraphPayload, readDiaryByDate } from './lib/starmap.mjs'
+import { STARMAP_PATH, applyConsoleAction, buildGraphPayload, readDiaryByDate, readStarmapBgm } from './lib/starmap.mjs'
 import { renderStarmapPage } from './lib/starmap-ui.mjs'
 import { MemoryStore } from './lib/store.mjs'
 
@@ -102,6 +102,16 @@ node cli.mjs preview --db <isolated/memory.db> [--notes <archive-dir>] [--port 4
         const result = await readDiaryByDate({ notes, date: url.searchParams.get('date') || '', clock: localClock })
         res.writeHead(result.status, { 'content-type': 'application/json; charset=utf-8' })
         res.end(JSON.stringify(result)); return
+      }
+      if (url.pathname === `${STARMAP_PATH}/api/bgm`) {
+        try {
+          const buf = await readStarmapBgm()
+          res.writeHead(200, { 'content-type': 'audio/mpeg', 'content-length': buf.length, 'cache-control': 'public, max-age=604800' })
+          res.end(req.method === 'HEAD' ? '' : buf)
+        } catch {
+          res.writeHead(404); res.end('bgm-not-available')
+        }
+        return
       }
       if (url.pathname === `${STARMAP_PATH}/api/action` && req.method === 'POST') {
         const chunks = []

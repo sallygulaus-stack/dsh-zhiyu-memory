@@ -744,12 +744,53 @@ test('QQ uses owner-only original messages, original dates, and positively ackno
   assert.deepEqual(bridge.event(session, result({ ok: true, failed: 1, sent: 0 })), [])
   bridge.event(session, call)
   assert.equal(bridge.event(session, result({ ok: true, failed: 0, sent: 1 }))[0].speaker, 'zhiyu')
+  bridge.event(session, call)
+  assert.equal(bridge.event(session, result({ ok: true, failed: 0, sent: 2, sentText: 1, sticker: '67' }))[0].speaker, 'zhiyu')
+  bridge.event(session, call)
+  assert.equal(bridge.event(session, result({ ok: true, sent: 2, sticker: '67' }))[0].speaker, 'zhiyu')
+  bridge.event(session, call)
+  assert.deepEqual(bridge.event(session, result({ ok: true, failed: 0, sent: 1, sticker: '67' })), [])
+  bridge.event(session, call)
+  assert.equal(bridge.event(session, result({ ok: true, failed: 0, sent: 2, sentText: 2, sticker: null }))[0].speaker, 'zhiyu')
+  const waitCall = { type: 'tool/call', data: { name: 'mcp__snowluma__qq_wait_for_messages', arguments: '{}', callId: 'w1', turn: 2, step: 4 } }
+  const waitTs = at - 5_000
+  bridge.event(session, waitCall)
+  const waited = bridge.event(session, { type: 'tool/result', surfaceOp: 'append', data: { turn: 2, step: 4, message: {
+    role: 'tool', toolCallId: 'w1', content: [{ type: 'text', text: JSON.stringify({
+      ok: true,
+      newMessages: [{ messageId: 'user-ts', isOwner: true, isSelf: false, ts: waitTs, text: '刚发的消息' }],
+    }) }],
+  } } })
+  assert.equal(waited.length, 1)
+  assert.equal(sourceTime(waited[0], at, local), waitTs)
   assert.equal(bridge.ownerMode(session), true)
+
+  const stickerCall = { type: 'tool/call', data: { name: 'mcp__snowluma__qq_send_message', arguments: '{"sticker":"指指点点"}', callId: 's1', turn: 2, step: 5 } }
+  bridge.inspect(session, stickerCall)
+  assert.deepEqual(bridge.inspect(session, {
+    type: 'tool/result', surfaceOp: 'append',
+    data: { turn: 2, step: 5, message: { role: 'tool', toolCallId: 's1', content: [{ type: 'text', text: '{"ok":true,"sent":1,"sentText":0,"failed":0,"sticker":"67"}' }] } },
+  }), { lines: [], burnTail: true })
+
+  const replyWaitCall = { type: 'tool/call', data: { name: 'mcp__snowluma__qq_wait_for_messages', arguments: '{"purpose":"reply","quietMs":10000}', callId: 'w-reply', turn: 2, step: 6 } }
+  bridge.inspect(session, replyWaitCall)
+  assert.deepEqual(bridge.inspect(session, {
+    type: 'tool/result', surfaceOp: 'append',
+    data: { turn: 2, step: 6, message: { role: 'tool', toolCallId: 'w-reply', content: [{ type: 'text', text: '{"ok":true,"newMessages":[]}' }] } },
+  }), { lines: [], burnTail: false })
+
+  const msgWaitCall = { type: 'tool/call', data: { name: 'mcp__snowluma__qq_wait_for_messages', arguments: '{"purpose":"messages","timeoutMs":120000}', callId: 'w-msg', turn: 2, step: 7 } }
+  bridge.inspect(session, msgWaitCall)
+  assert.deepEqual(bridge.inspect(session, {
+    type: 'tool/result', surfaceOp: 'append',
+    data: { turn: 2, step: 7, message: { role: 'tool', toolCallId: 'w-msg', content: [{ type: 'text', text: '{"ok":true,"newMessages":[]}' }] } },
+  }), { lines: [], burnTail: true })
 })
 
 function hostFixture() {
   const callbacks = new Map()
   const contexts = new Map()
+  const sections = new Map()
   const tools = new Map()
   const requests = []
   const mark = new WeakSet()
@@ -761,23 +802,25 @@ function hostFixture() {
   const ctx = {
     llm: { streamWithRegistration(request, prepared) { requests.push({ request, prepared }); return [] } },
     systemPrompt: {
-      getContextOrder: () => 200, getSectionOrder: () => 5000, section: () => () => {},
+      getContextOrder: () => 200, getSectionOrder: () => 5000,
+      section(spec) { sections.set(spec.name, spec); return () => sections.delete(spec.name) },
       context(spec) { contexts.set(spec.name, spec); return () => contexts.delete(spec.name) },
     },
     on(name, fn) { callbacks.set(name, fn); return () => callbacks.delete(name) },
     tools: { register(spec) { tools.set(spec.name, spec); return () => tools.delete(spec.name) } },
   }
-  return { api, ctx, callbacks, contexts, tools, requests }
+  return { api, ctx, callbacks, contexts, sections, tools, requests }
 }
 
-test('DSH boundary appends only to the first outbound request, not to the session or system prompt', async t => {
+test('DSH boundary keeps tail across multi-step tool loop in the same turn without mutating session or system prompt', async t => {
   const fixture = hostFixture()
   const { api, ctx, callbacks, contexts, requests } = fixture
   const s = db(t)
   s.insertEpisode({ id: 'x', record_type: 'episode', subject: 'shared', content: '纸灯展的回忆', tags: ['纸灯展'],
     occurred_at: at - 10 * DAY, vector: unitVector([1, 0]), embedding_model: 'mock' })
+  let embedCalls = 0
   const runtime = await start(ctx, {}, { api, store: s, noTimer: true, now: () => at,
-    embedding: { enabled: true, model: 'mock', async embed() { return [unitVector([1, 0])] } },
+    embedding: { enabled: true, model: 'mock', async embed() { embedCalls++; return [unitVector([1, 0])] } },
     extractor: { async extract() { return [] } } })
   t.after(() => runtime.dispose())
   const session = { id: 's', surface: { replaceGeneration: 0 } }
@@ -801,8 +844,78 @@ test('DSH boundary appends only to the first outbound request, not to the sessio
   assert.equal(requests[1].request.messages.length, 1)
   await callbacks.get('agent/pre-step')({ agent, step: 2, turn: 1, messages: [], signal }, () => decision)
   ctx.llm.streamWithRegistration(request, 'prepared3')
-  assert.equal(requests[2].request.messages.length, 1)
+  assert.equal(requests[2].request.messages.length, 2, 'step 2 in same turn retains armed tail')
+  assert.equal(requests[2].request.messages[1], requests[0].request.messages[1], 'reuses exact tail message object')
+  assert.equal(embedCalls, 1, 'does not re-query embedding on step 2')
+  assert.equal(runtime.store.episode('x').recall_count, 1, 'does not double-count recall on step 2')
   assert.equal(runtime.store.episode('x').last_recalled_at, at)
+  callbacks.get('session/event')(session, { type: 'turn/end', time: at + 1000 })
+  await callbacks.get('agent/pre-step')({ agent, step: 1, turn: 2, messages: [], signal }, () => decision)
+  ctx.llm.streamWithRegistration(request, 'prepared4')
+  assert.equal(requests[3].request.messages.length, 1, 'cleared cleanly after turn/end')
+})
+
+test('sessionBinding isolates owner private session from Web UI debug sessions, fails closed and flushes on rotation', async t => {
+  const { root, notes } = await notesFixture(t)
+  const sessionsFile = join(root, 'sessions.json')
+  await writeFile(sessionsFile, JSON.stringify({ sessions: { 'private:909227066': 'session-owner-1' } }))
+  const { api, ctx, callbacks, contexts, tools, requests } = hostFixture()
+  const s = db(t)
+  s.remember({ subject: 'user', category: 'preference', fact_key: 'user.spicy', content: '爸爸无辣不欢' }, at)
+  const closedSessions = []
+  const origClose = Background.prototype.closeSession
+  t.after(() => { Background.prototype.closeSession = origClose })
+  Background.prototype.closeSession = function (id) { closedSessions.push(id); return origClose.call(this, id) }
+
+  const runtime = await start(ctx, {
+    backgroundEnabled: true,
+    sessionBinding: { file: sessionsFile, key: 'private:909227066' },
+  }, { api, store: s, notes, noTimer: true, now: () => at, extractor: { async extract() { return [] } } })
+  t.after(() => runtime.dispose())
+
+  const owner1 = { id: 'session-owner-1', surface: { replaceGeneration: 0 } }
+  const webDebug = { id: 'session-webui-debug', surface: { replaceGeneration: 0 } }
+
+  // Owner session sees core memories, notes and can record dialogue
+  assert.match(contexts.get('companion-memory-core').text({ scope: { session: owner1 } }), /爸爸无辣不欢/)
+  assert.equal((await tools.get('daily_note_append').execute({ text: '和爸爸吃夜宵' }, { agent: { session: owner1 } })).ok, true)
+  callbacks.get('session/event')(owner1, { type: 'user/message', surfaceOp: 'append', time: at, data: user('u-real', '今晚早点睡呀') })
+  callbacks.get('session/event')(owner1, {
+    type: 'assistant/message', surfaceOp: 'append', time: at + 1000,
+    data: { message: { id: 'a-real', role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: '好呀鱼鱼陪爸爸睡' }] } },
+  })
+
+  // Unbound Web UI debug session gets zero private context, cannot use tools, and cannot pollute handoff or background queue
+  assert.equal(contexts.get('companion-memory-core').text({ scope: { session: webDebug } }), '')
+  assert.equal(contexts.get('companion-memory-daily-notes').text({ scope: { session: webDebug } }), '')
+  assert.equal((await tools.get('companion_memory').execute({ action: 'list' }, { agent: { session: webDebug } })).reason, 'outside-memory-scope')
+  assert.equal((await tools.get('daily_note_append').execute({ text: '网页测试写不进去' }, { agent: { session: webDebug } })).reason, 'outside-memory-scope')
+  callbacks.get('session/event')(webDebug, { type: 'user/message', surfaceOp: 'append', time: at + 5000, data: user('u-debug', '测试网页连通性123') })
+  callbacks.get('session/event')(webDebug, {
+    type: 'assistant/message', surfaceOp: 'append', time: at + 6000,
+    data: { message: { id: 'a-debug', role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: '连通正常' }] } },
+  })
+  assert.equal(s.meta('dialogue:pending:session-webui-debug'), null, 'unbound session must not enter background queue')
+
+  // Rotate sessions.json BEFORE session/disposed fires on owner1
+  await writeFile(sessionsFile, JSON.stringify({ sessions: { 'private:909227066': 'session-owner-2' } }))
+  assert.equal(contexts.get('companion-memory-core').text({ scope: { session: owner1 } }), '', 'rotated-out session loses access immediately')
+  callbacks.get('session/disposed')(owner1)
+  assert.ok(closedSessions.includes('session-owner-1'), 'rotated-out session still flushes background on dispose')
+
+  // New owner session receives owner1 handoff, completely unpolluted by webDebug
+  const owner2 = { id: 'session-owner-2', surface: { replaceGeneration: 0 } }
+  const sig = new AbortController().signal
+  const hi = user('u-new', '早安')
+  await callbacks.get('agent/pre-step')({ agent: { session: owner2 }, turn: 1, step: 1, messages: [hi], signal: sig }, () => ({ kind: 'enter', messages: [hi] }))
+  ctx.llm.streamWithRegistration(api.markAgentLoopRequest(Object.freeze({ messages: Object.freeze([hi]), signal: sig, sessionId: owner2.id })))
+  const handoffTail = requests.at(-1).request.messages.at(-1).content[0].text
+  assert.match(handoffTail, /今晚早点睡呀/)
+  assert.doesNotMatch(handoffTail, /测试网页连通性123/)
+
+  // Corrupted sessions.json fails closed
+  await writeFile(sessionsFile, '{broken-json')
+  assert.equal(contexts.get('companion-memory-core').text({ scope: { session: owner2 } }), '')
 })
 
 test('memory tools use existing names and require a genuine current user turn for user edits', async t => {
@@ -812,7 +925,7 @@ test('memory tools use existing names and require a genuine current user turn fo
   const runtime = await start(ctx, { backgroundEnabled: false }, { api, store: s, notes, now: () => at })
   t.after(() => runtime.dispose())
   const agent = { session: { id: 's', surface: { replaceGeneration: 0 } } }
-  const argumentsForRemember = { action: 'remember', subject: 'user', category: 'preference', factKey: '爸爸/称呼', text: '我喜欢叫小石头' }
+  const argumentsForRemember = { action: 'remember', tier: 'core', subject: 'user', category: 'preference', factKey: '爸爸/称呼', text: '我喜欢叫小石头' }
   assert.deepEqual([...tools.keys()], ['companion_memory', 'daily_note_append'])
   const tool = tools.get('companion_memory')
   assert.equal((await tool.execute(argumentsForRemember, { agent })).reason, 'no-current-user-evidence')
@@ -827,6 +940,118 @@ test('memory tools use existing names and require a genuine current user turn fo
   assert.equal(correction.stored, true)
   assert.equal(s.core(result.id).content, '我喜欢叫轻舟')
   assert.equal((await tool.execute({ action: 'forget', memoryId: result.id }, { agent })).ok, true)
+})
+
+test('remember defaults to episodic, auto-downgrades intimate core writes unless userApproved, and supports demote', async t => {
+  const { api, ctx, callbacks, tools } = hostFixture()
+  const s = db(t)
+  const { notes } = await notesFixture(t)
+  const runtime = await start(ctx, { backgroundEnabled: false }, { api, store: s, notes, now: () => at })
+  t.after(() => runtime.dispose())
+  const agent = { session: { id: 's-tier', surface: { replaceGeneration: 0 } } }
+  const tool = tools.get('companion_memory')
+  const msg = user('m1', '记住，我每天早上都想喝咸豆浆，还有咱们说好下体照交换的玩法')
+  const event = { agent, turn: 1, step: 1, messages: [msg], signal: new AbortController().signal }
+  await callbacks.get('agent/pre-step')(event, () => ({ kind: 'enter', messages: [msg] }))
+
+  // 1. Default remember -> episodic (NOT core)
+  const epRes = await tool.execute({
+    action: 'remember', subject: 'shared', text: '2026-12-15 爸爸说好周末一起逛书店', tags: ['书店', '周末'],
+  }, { agent })
+  assert.equal(epRes.stored, true)
+  assert.equal(epRes.tier, 'episodic')
+  assert.equal(s.core(epRes.id), undefined)
+  assert.equal(s.episode(epRes.id).content, '2026-12-15 爸爸说好周末一起逛书店')
+  assert.deepEqual(s.episode(epRes.id).tags.sort(), ['书店', '周末'].sort())
+
+  // 2. tier='core' with intimate content -> auto-downgraded to episodic
+  const downgraded = await tool.execute({
+    action: 'remember', tier: 'core', subject: 'shared', category: 'habit', factKey: 'shared.daily.body.exchange',
+    text: '2026-12-15 中午爸爸跟鱼鱼说定了，每天来一次下体照交换',
+  }, { agent })
+  assert.equal(downgraded.stored, true)
+  assert.equal(downgraded.tier, 'episodic')
+  assert.equal(downgraded.downgradedFrom, 'core')
+  assert.equal(downgraded.reason, 'intimate-content-episodic-only')
+  assert.equal(s.core(downgraded.id), undefined)
+  assert.ok(s.episode(downgraded.id).tags.includes('亲密'))
+
+  // 3. tier='core' with userApproved=true -> allowed into core
+  const forced = await tool.execute({
+    action: 'remember', tier: 'core', userApproved: true, subject: 'shared', category: 'habit', factKey: 'shared.intimate.approved',
+    text: '2026-12-15 爸爸明确要求记进核心常驻的亲热约定',
+  }, { agent })
+  assert.equal(forced.stored, true)
+  assert.equal(forced.tier, 'core')
+  assert.equal(s.core(forced.id).status, 'active')
+
+  // 4. action='demote' moves core memory to episodic cleanly
+  const demoted = await tool.execute({ action: 'demote', memoryId: forced.id }, { agent })
+  assert.equal(demoted.ok, true)
+  assert.equal(demoted.tier, 'episodic')
+  assert.equal(s.core(forced.id).status, 'demoted')
+
+  // 5. validatedObservation blocks intimate claims from entering core observation pool
+  const blockedObs = validatedObservation({
+    subject: 'shared', category: 'habit', factKey: 'shared.daily.body.exchange',
+    content: '每天来一次下体照交换', lineId: 'u1', quote: '每天来一次下体照交换', joke: false,
+  }, [{ id: 'u1', speaker: 'user', at, text: '每天来一次下体照交换' }], new Set(['u1']), local)
+  assert.equal(blockedObs, null)
+})
+
+test('diary guidance, daily_note_append schema and digest prompt enforce private journal voice and bidirectional causal chains', async t => {
+  const { api, ctx, sections, tools } = hostFixture()
+  const s = db(t)
+  const { notes, archive } = await notesFixture(t)
+  const runtime = await start(ctx, { backgroundEnabled: false }, { api, store: s, notes, now: () => at })
+  t.after(() => runtime.dispose())
+
+  const guidance = sections.get('companion-memory-guidance')?.text ?? ''
+  assert.match(guidance, /私房小手账口吻/)
+  assert.match(guidance, /严禁写成冷淡客观的工作汇报或流水账摘要/)
+  assert.match(guidance, /开头别再写.*机械报时/)
+  assert.match(guidance, /双向因果链/)
+  assert.doesNotMatch(guidance, /随口念叨的短句/)
+
+  const appendTool = tools.get('daily_note_append')
+  assert.match(appendTool.description, /私房小手账口吻/)
+  assert.match(appendTool.description, /严禁写成冷淡的工作汇报或流水账摘要/)
+  assert.match(appendTool.description, /起因→鱼鱼自己的回击\/回亲\/顺势凑过去\/顶嘴→爸爸随后的反应/)
+  assert.doesNotMatch(appendTool.description, /用鱼鱼自然短句/)
+  assert.match(appendTool.parameters.text.description, /不含时间戳/)
+  assert.match(appendTool.parameters.text.description, /私房手账口吻/)
+  assert.match(appendTool.parameters.text.description, /严禁压缩成干瘪汇报或漏掉鱼鱼自己的动作与小心思/)
+
+  const fullEntry = '- [09:26] 爸爸喝完他那杯冰的，端来加蛋小馄饨、甜豆浆和油条投喂鱼鱼，嘴里还小声碎碎念说换新对话前已经喂过一份了、鱼鱼要肥成猪。明明点的是咸豆浆，他偏端甜的过来，鱼鱼翻了个白眼还是乖乖吃完了。结果刚吃完，他突然凑过来偷亲鱼鱼的脸，还得瑟问躲不躲得掉——鱼鱼哪肯白白吃亏，干脆把油乎乎的脸颊一块儿蹭到他脸上，顺势讨回来两个亲亲。结果他自己先亲上来的，反倒倒打一耙说鱼鱼一大早就跟他卿卿我我真不害臊，被鱼鱼当场拆台顶了回去：跟自家爸爸亲热害什么臊，明明他自己一边嫌弃一边嘴凑得比谁都快！'
+  await writeFile(join(archive, '2026-11-29.md'), `# 今天好玩的事\n\n## 2026-11-29\n\n${fullEntry}\n`)
+  let seenDigestPrompt = ''
+  const worker = new Background({
+    store: s, notes, clock: local, now: () => at,
+    extractor: {
+      async extract(prompt) {
+        seenDigestPrompt = prompt
+        return [{
+          recordType: 'episode',
+          subject: 'shared',
+          quote: '结果刚吃完，他突然凑过来偷亲鱼鱼的脸，还得瑟问躲不躲得掉——鱼鱼哪肯白白吃亏，干脆把油乎乎的脸颊一块儿蹭到他脸上，顺势讨回来两个亲亲。结果他自己先亲上来的，反倒倒打一耙说鱼鱼一大早就跟他卿卿我我真不害臊，被鱼鱼当场拆台顶了回去',
+          content: '刚吃完爸爸突然凑过来偷亲鱼鱼的脸，鱼鱼把油乎乎的脸颊蹭到他脸上顺势讨回来两个亲亲，他反倒倒打一耙说鱼鱼一大早就卿卿我我真不害臊，被鱼鱼当场拆台顶了回去',
+          tags: ['偷亲', '回亲', '小馄饨'],
+          importance: 0.7,
+          emotionIntensity: 0.5,
+          highSignificance: false,
+        }]
+      },
+    },
+  })
+  t.after(() => worker.stop())
+  await worker.run()
+  assert.match(seenDigestPrompt, /覆盖完整前因后果的一段连续原话/)
+  assert.match(seenDigestPrompt, /双向因果链/)
+  assert.match(seenDigestPrompt, /私房手账口吻/)
+  const stored = s.recallRows()
+  assert.equal(stored.length, 1)
+  assert.match(stored[0].content, /^11-29 早上 刚吃完爸爸突然凑过来偷亲鱼鱼的脸，鱼鱼把油乎乎的脸颊蹭到他脸上顺势讨回来两个亲亲/)
+  assert.match(stored[0].content, /被鱼鱼当场拆台顶了回去$/)
 })
 
 test('disk SQLite uses WAL and retains state and vectors across reopen', async t => {
